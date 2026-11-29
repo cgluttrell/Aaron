@@ -212,7 +212,7 @@ export type ReplyOperation = {
   markWaitingForDeferredMaintenance(): void;
   /** Return a maintenance-waiting operation to queued if the run has not started. */
   markDeferredMaintenanceWaitEnded(): void;
-  markWaitingForGlobalLane(): void;
+  markWaitingForGlobalLane(slotDeadlineAtMs?: number): void;
   /** Return a global-lane-waiting operation to queued once capacity is granted. */
   markGlobalLaneWaitEnded(): void;
   markTerminalRecovery(): void;

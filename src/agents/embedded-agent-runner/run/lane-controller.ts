@@ -58,6 +58,10 @@ import { claimAgentSessionWriter } from "./session-bootstrap.js";
 
 type LaneParams = RunEmbeddedAgentParams & { sessionFile: string };
 
+// A granted slot may still be blocked on writer claim or placement admission.
+// This is separate from the unbounded wait for capacity that has not been granted.
+export const GLOBAL_LANE_START_DEADLINE_MS = 10 * 60_000;
+
 export function createEmbeddedRunLaneController<TParams extends LaneParams>(options: {
   getLifecycleGeneration: () => string;
   getParams: () => TParams;
@@ -330,6 +334,8 @@ export function createEmbeddedRunLaneController<TParams extends LaneParams>(opti
     let waitingForGlobalLaneAdmission = true;
     const waitingWatchdog = options.getParams().replyOperation?.watchdog ?? executionWatchdog;
     let capacityWait: SessionWatchdogWait | undefined;
+    let heldCapacityDeadlineAtMs: number | undefined;
+    let heldCapacityExecution: ReturnType<SessionControllerWatchdog["beginExecution"]> | undefined;
     let ownsCapacityWait = false;
     const beginCapacityWait = () => {
       if (ownsCapacityWait || !waitingForGlobalLaneAdmission || abortSignal.aborted) {
@@ -337,11 +343,19 @@ export function createEmbeddedRunLaneController<TParams extends LaneParams>(opti
       }
       ownsCapacityWait = true;
       ownedGlobalCapacityWaits += 1;
-      options.getParams().replyOperation?.markWaitingForGlobalLane();
-      capacityWait = waitingWatchdog?.beginWait({
-        kind: "global_capacity",
-        isCurrent: () => waitingForGlobalLaneAdmission && !abortSignal.aborted,
-      });
+      const operation = options.getParams().replyOperation;
+      if (capacityHeld && heldCapacityDeadlineAtMs !== undefined) {
+        operation?.markWaitingForGlobalLane(heldCapacityDeadlineAtMs);
+      } else {
+        operation?.markWaitingForGlobalLane();
+      }
+      if (!operation) {
+        capacityWait = waitingWatchdog?.beginWait({
+          kind: capacityHeld ? "global_capacity_held" : "global_capacity",
+          deadlineAtMs: capacityHeld ? heldCapacityDeadlineAtMs : undefined,
+          isCurrent: () => waitingForGlobalLaneAdmission && !abortSignal.aborted,
+        });
+      }
     };
     const finishGlobalLaneAdmission = () => {
       if (!waitingForGlobalLaneAdmission) {
@@ -349,6 +363,7 @@ export function createEmbeddedRunLaneController<TParams extends LaneParams>(opti
       }
       waitingForGlobalLaneAdmission = false;
       capacityWait?.close();
+      heldCapacityExecution?.close();
       if (ownsCapacityWait) {
         ownsCapacityWait = false;
         ownedGlobalCapacityWaits -= 1;
@@ -494,6 +509,19 @@ export function createEmbeddedRunLaneController<TParams extends LaneParams>(opti
             capacityHeld = true;
             activeGlobalCapacityTickets += 1;
             noteLaneTaskProgress();
+            // The queue has granted this exact ticket. Replace its healthy
+            // capacity wait with a bounded pre-admission wait. Execution
+            // deadlines outrank waits in the watchdog's stop policy.
+            capacityWait?.close();
+            if (ownsCapacityWait) {
+              ownsCapacityWait = false;
+              ownedGlobalCapacityWaits -= 1;
+            }
+            heldCapacityDeadlineAtMs = Date.now() + GLOBAL_LANE_START_DEADLINE_MS;
+            beginCapacityWait();
+            heldCapacityExecution = waitingWatchdog?.beginExecution(() =>
+              capacityHeld && waitingForGlobalLaneAdmission ? heldCapacityDeadlineAtMs : undefined,
+            );
             try {
               if (started) {
                 endCapacityWait();
@@ -505,6 +533,8 @@ export function createEmbeddedRunLaneController<TParams extends LaneParams>(opti
               started = true;
               return await ticket();
             } finally {
+              heldCapacityExecution?.close();
+              heldCapacityExecution = undefined;
               capacityHeld = false;
               activeGlobalCapacityTickets -= 1;
             }

@@ -5,6 +5,7 @@ export const SESSION_WATCHDOG_CLEANUP_MS = 60_000;
 
 type SessionWatchdogWaitKind =
   | "global_capacity"
+  | "global_capacity_held"
   | "deferred_maintenance"
   | "human_question"
   | "approval"

@@ -173,7 +173,7 @@ export function createSessionControllerWatchdog(params: {
     }
     // An approval deadline is supplied by the real approval owner, never invented here.
     if (
-      (input.kind === "approval" || input.kind === "retry" || input.kind === "backend") &&
+      ["approval", "retry", "backend", "global_capacity_held"].includes(input.kind) &&
       !Number.isFinite(input.deadlineAtMs)
     ) {
       throw new Error("Owned bounded wait requires its deadline");
@@ -383,6 +383,7 @@ export function createSessionControllerWatchdog(params: {
     };
     recovery = ownedRecovery;
     recoveryAction = decision.action;
+    params.onWarning?.(decision);
     let ownedPendingTick: typeof pendingTick;
     const deadlineResult = new Promise<SessionWatchdogDecision>((resolve) => {
       ownedPendingTick = { decision, resolve };
