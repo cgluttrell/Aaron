@@ -9,6 +9,7 @@ import {
   type ConversationRef,
   type SessionBindingRecord,
 } from "../../infra/outbound/session-binding-service.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { warnPluginSdkDeprecation } from "../../plugins/sdk-deprecation.js";
 import type { ResolvedAgentRoute } from "../../routing/resolve-route.js";
 import { deriveLastRoutePolicy } from "../../routing/resolve-route.js";
@@ -28,6 +29,7 @@ import type { ConfiguredBindingResolution } from "./binding-types.js";
 import { resolveConfiguredBinding } from "./configured-binding-registry.js";
 
 const CONFIGURED_BINDING_ROUTE_READY_TIMEOUT_MS = 30_000;
+const bindingLog = createSubsystemLogger("channels/binding");
 
 export type ConfiguredBindingRouteResult = {
   bindingResolution: ConfiguredBindingResolution | null;
@@ -286,7 +288,7 @@ export async function ensureConfiguredBindingRouteReady(params: {
   cfg: OpenClawConfig;
   bindingResolution: ConfiguredBindingResolution | null;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
-  return await raceWithTimeout(
+  const result = await raceWithTimeout(
     ensureConfiguredBindingTargetReady(params),
     CONFIGURED_BINDING_ROUTE_READY_TIMEOUT_MS,
     (): { ok: false; error: string } => {
@@ -299,4 +301,15 @@ export async function ensureConfiguredBindingRouteReady(params: {
     },
     { ref: false },
   );
+  if (!result.ok) {
+    const conversation = params.bindingResolution?.record?.conversation;
+    const target = params.bindingResolution?.statefulTarget;
+    bindingLog.warn(
+      `configured binding not ready; inbound message dropped: ${result.error}` +
+        ` channel=${conversation?.channel ?? "unknown"} accountId=${conversation?.accountId ?? "unknown"}` +
+        ` conversationId=${conversation?.conversationId ?? "unknown"}` +
+        ` driver=${target?.driverId ?? "unknown"} sessionKey=${target?.sessionKey ?? "unknown"}`,
+    );
+  }
+  return result;
 }
