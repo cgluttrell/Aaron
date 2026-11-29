@@ -19,6 +19,7 @@ import { testing } from "../sessions/session-controller.test-support.js";
 import { recoverStuckDiagnosticSession } from "./diagnostic-stuck-session-recovery.runtime.js";
 
 // Writer custody is not the subject of this queue/recovery regression.
+// mock-isolation: writer custody is outside this real queue and recovery regression.
 vi.mock("../agents/embedded-agent-runner/run/session-bootstrap.js", () => ({
   claimAgentSessionWriter: vi.fn(async () => undefined),
 }));
@@ -81,12 +82,16 @@ describe("stuck session recovery: global lane deadlock (T5557/B20)", () => {
       }
       await new Promise<never>((_resolve, reject) => {
         if (providerAbort.signal.aborted) {
-          reject(providerAbort.signal.reason);
+          reject(new Error("placement aborted", { cause: providerAbort.signal.reason }));
           return;
         }
-        providerAbort.signal.addEventListener("abort", () => reject(providerAbort.signal.reason), {
-          once: true,
-        });
+        providerAbort.signal.addEventListener(
+          "abort",
+          () => reject(new Error("placement aborted", { cause: providerAbort.signal.reason })),
+          {
+            once: true,
+          },
+        );
       });
     };
     const uninstallPlacement = installSessionPlacementAdmissionProvider({
@@ -229,6 +234,10 @@ describe("stuck session recovery: global lane deadlock (T5557/B20)", () => {
       operation.attachBackend({ kind: "embedded", runId: "run-slow", cancel });
       const deadlineAtMs = operation.watchdog.snapshot().executionDeadlineAtMs!;
       expect(deadlineAtMs).toBeGreaterThan(0);
+      expect(operation.watchdog.snapshot().waits).toContainEqual({
+        kind: "global_capacity_held",
+        deadlineAtMs,
+      });
       vi.setSystemTime(deadlineAtMs - 1);
       await operation.watchdog.tick();
       expect(cancel).not.toHaveBeenCalled();

@@ -60,7 +60,7 @@ type LaneParams = RunEmbeddedAgentParams & { sessionFile: string };
 
 // A granted slot may still be blocked on writer claim or placement admission.
 // This is separate from the unbounded wait for capacity that has not been granted.
-export const GLOBAL_LANE_START_DEADLINE_MS = 10 * 60_000;
+export const GLOBAL_LANE_START_DEADLINE_MS = 31 * 60_000;
 
 export function createEmbeddedRunLaneController<TParams extends LaneParams>(options: {
   getLifecycleGeneration: () => string;
@@ -349,7 +349,9 @@ export function createEmbeddedRunLaneController<TParams extends LaneParams>(opti
       } else {
         operation?.markWaitingForGlobalLane();
       }
-      if (!operation) {
+      // A re-admitted operation still needs the deadline-free capacity wait.
+      // Once granted, the operation owns the bounded held-slot wait instead.
+      if (!operation || !capacityHeld) {
         capacityWait = waitingWatchdog?.beginWait({
           kind: capacityHeld ? "global_capacity_held" : "global_capacity",
           deadlineAtMs: capacityHeld ? heldCapacityDeadlineAtMs : undefined,
@@ -511,7 +513,7 @@ export function createEmbeddedRunLaneController<TParams extends LaneParams>(opti
             noteLaneTaskProgress();
             // The queue has granted this exact ticket. Replace its healthy
             // capacity wait with a bounded pre-admission wait. Execution
-            // deadlines outrank waits in the watchdog's stop policy.
+            // The held wait stops a stalled admission; execution mirrors its deadline.
             capacityWait?.close();
             if (ownsCapacityWait) {
               ownsCapacityWait = false;

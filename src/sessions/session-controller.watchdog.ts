@@ -383,7 +383,6 @@ export function createSessionControllerWatchdog(params: {
     };
     recovery = ownedRecovery;
     recoveryAction = decision.action;
-    params.onWarning?.(decision);
     let ownedPendingTick: typeof pendingTick;
     const deadlineResult = new Promise<SessionWatchdogDecision>((resolve) => {
       ownedPendingTick = { decision, resolve };
