@@ -177,6 +177,68 @@ it("adopts active steering through prepared policy without caller-thread SQL", a
   });
 });
 
+it("discards a backend-refused steer after its source authority is revoked", async () => {
+  await withOpenClawTestState({ scenario: "minimal" }, async () => {
+    const key = "agent:main:revoked-worker-steering";
+    const run = createQueueTestRun({
+      prompt: "revoked source input",
+      messageId: "revoked-input",
+      originatingChannel: "webchat",
+    });
+    Object.assign(run.run, { agentId: "main", sessionKey: key, senderIsOwner: true });
+    let revoked = false;
+    run.operatorAuthority = createAdmittedRunOperatorAuthority({
+      profileId: "revoked-steering-requester",
+      scopes: ["operator.read", "operator.write"],
+      source: {},
+      assertCurrent() {
+        if (revoked) {
+          throw new Error("source revoked");
+        }
+      },
+    });
+    const { operation, fingerprint } = await prepareOperation(run);
+    const entered = createDeferred<void>();
+    const release = createDeferred<void>();
+    attachSteerBackend(operation, fingerprint, {
+      async queueMessage() {
+        throw new Error("Expected awaited steering");
+      },
+      async queueMessageAsync(_text, options, preparation) {
+        await preparation.prepareCurrent();
+        entered.resolve();
+        await release.promise;
+        options?.onQueueAccepted?.(false);
+        preparation.assertCurrent();
+        throw new Error("backend refused input");
+      },
+    });
+    const followup = vi.fn(async () => {});
+    const resultState: ReplyOperationRunState = {};
+    const steering = runActiveReplySteer(
+      createSteerParams(key, run, operation, {
+        opts: { runId: "revoked-input" },
+        replyOperationRunState: resultState,
+        runFollowup: followup,
+      }),
+    );
+    try {
+      await entered.promise;
+      revoked = true;
+      release.resolve();
+      await expect(steering).rejects.toThrow();
+      expect(resultState.admission).not.toEqual({ status: "accepted", mode: "followup" });
+      expect(getExistingFollowupQueue(key)?.items ?? []).toEqual([]);
+      expect(followup).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await steering.catch(() => {});
+      clearSessionQueues([key], getSessionControllerEntryForOperation(operation).target);
+      operation.complete();
+    }
+  });
+});
+
 it.for([
   { key: "agent:main:main", incoming: "requester-c", steered: true },
   { key: "agent:main:main", incoming: "requester-d", steered: false },
