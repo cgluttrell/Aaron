@@ -19,6 +19,17 @@ import {
   resetConfiguredBindingTargetInPlace,
 } from "./binding-targets.js";
 import type { ConfiguredBindingResolution } from "./binding-types.js";
+const bindingLog = vi.hoisted(() => ({ warn: vi.fn() }));
+vi.mock("../../logging/subsystem.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../logging/subsystem.js")>();
+  return {
+    ...actual,
+    createSubsystemLogger: (subsystem: string) => {
+      const logger = actual.createSubsystemLogger(subsystem);
+      return subsystem === "channels/binding" ? { ...logger, warn: bindingLog.warn } : logger;
+    },
+  };
+});
 const acp = vi.hoisted(() => ({
   ensureConfiguredAcpBindingTargetReady: vi.fn(),
   resolveAcpBindingTargetBySessionKey: vi.fn(),
@@ -222,16 +233,21 @@ it("rejects opaque targets missing plugin ownership", () => {
 });
 it("bounds unsettled configured-binding readiness", async () => {
   vi.useFakeTimers();
-  acp.ensureConfiguredAcpBindingTargetReady.mockReturnValue(new Promise<never>(() => {}));
+  const ready = createDeferredCore<{ ok: false; error: string }>();
+  acp.ensureConfiguredAcpBindingTargetReady.mockReturnValue(ready.promise);
   const resultPromise = ensureConfiguredBindingRouteReady({
     cfg: {} as never,
-    bindingResolution: { statefulTarget: { driverId: "acp" } } as never,
+    bindingResolution: createBindingResolution("acp"),
   });
   await vi.advanceTimersByTimeAsync(30_000);
   await expect(resultPromise).resolves.toEqual({
     ok: false,
     error: "Configured binding route ready check timed out",
   });
+  expect(bindingLog.warn).toHaveBeenCalledTimes(1);
+  ready.resolve({ ok: false, error: "late failure" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(bindingLog.warn).toHaveBeenCalledTimes(1);
 });
 
 function createBindingResolution(driverId: string): ConfiguredBindingResolution {
@@ -267,6 +283,35 @@ function createBindingResolution(driverId: string): ConfiguredBindingResolution 
     },
   };
 }
+
+it("warns once at the default level when readiness drops an inbound message", async () => {
+  acp.ensureConfiguredAcpBindingTargetReady.mockResolvedValue({
+    ok: false,
+    error: "ACP disconnected",
+  });
+  await expect(
+    ensureConfiguredBindingRouteReady({
+      cfg: {},
+      bindingResolution: createBindingResolution("acp"),
+    }),
+  ).resolves.toEqual({ ok: false, error: "ACP disconnected" });
+  expect(bindingLog.warn).toHaveBeenCalledExactlyOnceWith(
+    "configured binding not ready; inbound message dropped: ACP disconnected" +
+      " channel=demo accountId=default conversationId=room-1" +
+      " driver=acp sessionKey=agent:codex:acp",
+  );
+});
+
+it("does not warn when the configured binding is ready", async () => {
+  acp.ensureConfiguredAcpBindingTargetReady.mockResolvedValue({ ok: true });
+  await expect(
+    ensureConfiguredBindingRouteReady({
+      cfg: {},
+      bindingResolution: createBindingResolution("acp"),
+    }),
+  ).resolves.toEqual({ ok: true });
+  expect(bindingLog.warn).not.toHaveBeenCalled();
+});
 
 it("delegates readiness to the ACP owner", async () => {
   const ensureReady = acp.ensureConfiguredAcpBindingTargetReady.mockResolvedValue({ ok: true });
