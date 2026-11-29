@@ -509,6 +509,8 @@ export async function applyShortTermPromotions(
         if (toAppend.length > 0) {
           // Model absence or rejected output preserves the shipped append-only
           // promotion contract, so a deep sweep never loses eligible memories.
+          // Semantic consolidation has a loss limit; older fully generated
+          // display sections may rotate to make new promotions visible.
           const appendPlan = buildBudgetedMemoryAppend({
             existingMemory,
             newSection: buildPromotionSection(
@@ -518,7 +520,6 @@ export async function applyShortTermPromotions(
               options.maxPromotedSnippetTokens,
             ),
             budgetChars,
-            maxPriorEntryLossFraction,
           });
           const { content, droppedDates } = appendPlan;
           if (budgetChars > 0 && content.length > budgetChars) {

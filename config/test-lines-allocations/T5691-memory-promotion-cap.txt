@@ -1,0 +1,3 @@
+77
+# Exact net test LF growth for ported stable PR 96 regression and first-run-at-cap owner-text proof.
+# No production setting or config key is added.
