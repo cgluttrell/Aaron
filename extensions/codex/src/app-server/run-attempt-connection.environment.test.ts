@@ -179,6 +179,9 @@ describe("Codex local tool environment placement", () => {
         expect(resolveCodexAppServerSpawnEnv(refreshed.start, {}).GIT_CONFIG_PARAMETERS).toBe(
           expectedParameters,
         );
+        expect(codexAppServerStartOptionsKey(refreshed.start)).toBe(
+          codexAppServerStartOptionsKey(connection.appServer.start),
+        );
         if (expected) {
           expect(codexAppServerStartOptionsKey(refreshed.start)).not.toBe(
             codexAppServerStartOptionsKey({

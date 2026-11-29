@@ -32,7 +32,7 @@ describe("runReplyAgent media path normalization", () => {
   afterEach(cleanupAgentRunnerMediaTestState);
 
   it.each(["device-a", "device-b"])(
-    "steers active non-streaming prompts from reviewer %s in steer queue mode",
+    "steers active non-streaming prompts without a target key from reviewer %s in steer queue mode",
     async (approvalReviewerDeviceId) => {
       acceptSteer();
       const followupRun = createMediaFollowupRun({ prompt: "generate chart" });
@@ -42,6 +42,8 @@ describe("runReplyAgent media path normalization", () => {
       const params = await makeSteerParams({ followupRun });
       followupRun.run.approvalReviewerDeviceId = approvalReviewerDeviceId;
 
+      expect(params.sessionKey).toBeUndefined();
+      expect(params.replyOperation?.key).toBe("main");
       await runReplyAgent(params);
 
       expectAcceptedSteer("generate chart");
