@@ -9,6 +9,7 @@ import {
   resetAgentEventsForTest,
   rotateAgentEventLifecycleGeneration,
 } from "../../../infra/agent-events.js";
+import { AGENT_RUN_CONTEXT_TTL_MS } from "../../../infra/agent-run-registry.js";
 import {
   getCommandLaneSnapshot,
   setCommandLaneConcurrency,
@@ -30,6 +31,7 @@ import { createTestAdmittedRunContext } from "../../admitted-run-context.test-su
 import { detachActiveEmbeddedRun, attachActiveEmbeddedRun } from "../runs.js";
 import { createEmbeddedRunHandle } from "../runs.test-support.js";
 import { outsideExecutionCapacity } from "./execution-capacity.js";
+import { GLOBAL_LANE_START_DEADLINE_MS } from "./lane-controller.js";
 import { createLaneControllerFixture } from "./lane-controller.test-support.js";
 import { EMBEDDED_RUN_LANE_TIMEOUT_GRACE_MS as GRACE_MS } from "./lane-runtime.js";
 import type { RunEmbeddedAgentParams } from "./params.js";
@@ -38,6 +40,12 @@ import type { RunEmbeddedAgentParams } from "./params.js";
 vi.mock("./session-bootstrap.js", () => ({
   claimAgentSessionWriter: vi.fn(async () => undefined),
 }));
+
+it("keeps the held-slot deadline above the context TTL", () => {
+  expect(AGENT_RUN_CONTEXT_TTL_MS).toBe(30 * 60_000);
+  expect(GLOBAL_LANE_START_DEADLINE_MS).toBe(31 * 60_000);
+  expect(GLOBAL_LANE_START_DEADLINE_MS).toBeGreaterThan(AGENT_RUN_CONTEXT_TTL_MS);
+});
 
 beforeEach(() => {
   setRuntimeConfigSnapshot({});
