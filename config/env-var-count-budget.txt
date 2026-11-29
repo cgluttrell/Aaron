@@ -21,4 +21,5 @@
 # Retiring A2UI removes its four renderer build environment names.
 # OPENCLAW_CONFIG_READONLY_NOTICE (#187015) lets the deployment explain where to edit Gateway configuration.
 # Ordinary Git updates now consume the existing, documented source-build declaration flag.
-459
+# T4574/T5622 retains the OPENCLAW_CODEX_NATIVE_HOOK_RELAY kill switch already counted on stable.
+460
