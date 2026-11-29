@@ -454,8 +454,17 @@ export function createReplyOperation(params: CreateReplyOperationParams): ReplyO
     markDeferredMaintenanceWaitEnded() {
       apply({ type: "maintenance-ready" });
     },
-    markWaitingForGlobalLane() {
+    markWaitingForGlobalLane(slotDeadlineAtMs) {
       apply({ type: "lane-wait" });
+      if (slotDeadlineAtMs === undefined) {
+        return;
+      }
+      phaseWait?.close();
+      phaseWait = watchdog.beginWait({
+        kind: "global_capacity_held",
+        deadlineAtMs: slotDeadlineAtMs,
+        isCurrent: () => owner.active === operation && state.phase === "waiting_for_global_lane",
+      });
     },
     markGlobalLaneWaitEnded() {
       apply({ type: "lane-ready" });
@@ -596,9 +605,7 @@ export function createReplyOperation(params: CreateReplyOperationParams): ReplyO
       detachUpstreamAbort();
       watchdog.beginFinalization();
     },
-    retainFailureUntilComplete() {
-      // Published SDK opt-in; controller failures already retain custody until complete().
-    },
+    retainFailureUntilComplete() {},
     yield() {
       const before = state;
       apply({ type: "yield" });
