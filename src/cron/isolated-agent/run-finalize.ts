@@ -258,8 +258,7 @@ export async function finalizeCronRun(params: {
   } = cronPayloadOutcome;
   const failureMarker = findDeclaredCronFailureMarker(
     finalRunResult.meta?.finalAssistantVisibleText ?? outputText,
-    prepared.cfgWithAgentDefaults.cron?.agentTurnFailureMarkers ??
-      DEFAULT_AGENT_TURN_FAILURE_MARKERS,
+    DEFAULT_AGENT_TURN_FAILURE_MARKERS,
   );
   const hasFailedAgentReply = failureMarker !== undefined;
   if (includeReasoning && !hasFatalErrorPayload && deliveryDisposition.kind === "visible") {

@@ -83,13 +83,6 @@ describe("runCronIsolatedAgentTurn - meta.error status propagation", () => {
     });
   });
 
-  it("honors an empty configured failure-marker list", async () => {
-    await useRealOutcome();
-    mockAgentRun({ payloads: [{ text: "FAILED: processing stopped" }] });
-    const result = await runTurn({ cfg: { cron: { agentTurnFailureMarkers: [] } } });
-    expectObjectFields(result, { status: "ok", error: undefined });
-  });
-
   it.each([false, true])(
     "keeps delivery target failure separate from execution (agent failed: %s)",
     async (agentFailed) => {
