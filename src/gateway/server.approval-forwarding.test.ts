@@ -153,8 +153,9 @@ async function checkApprovalForwarding() {
           id,
           decision: "deny",
         });
-        expect(resolved.ok).toBe(true);
-        expect((await waitForGatewayActiveWork(5_000)).drained).toBe(true);
+        expect(resolved.ok, JSON.stringify(resolved.error)).toBe(true);
+        const activeWork = await waitForGatewayActiveWork(5_000);
+        expect(activeWork.drained, JSON.stringify(activeWork.snapshot)).toBe(true);
       }
       expect(prompts()).toHaveLength(forwarded ? 1 : 0);
       if (forwarded) {
