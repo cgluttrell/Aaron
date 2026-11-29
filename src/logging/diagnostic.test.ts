@@ -229,6 +229,17 @@ describe("stuck session diagnostics threshold", () => {
     warnSpy = vi.spyOn(diagnosticLogger, "warn").mockImplementation(() => undefined);
   });
 
+  it("does not treat a wall-clock jump as a late heartbeat tick", () => {
+    startHeartbeat();
+    const monotonicStart = performance.now();
+    vi.setSystemTime(60_000);
+    expect(performance.now()).toBe(monotonicStart);
+    vi.advanceTimersByTime(30_000);
+
+    expect(performance.now() - monotonicStart).toBe(30_000);
+    expectLoggerMessageContaining(warnSpy, "liveness heartbeat delayed", false);
+  });
+
   it("does not count a single in-flight turn as queued work without an active run", () => {
     const sessionFile = "/tmp/openclaw-heartbeat-session.jsonl";
     startHeartbeat();
@@ -261,6 +272,7 @@ describe("stuck session diagnostics threshold", () => {
     "reports $name without inventing ownerless recovery",
     async ({ progressAt, tickAt, warns }) => {
       const clock = createGatewaySchedulerClock(0);
+      vi.spyOn(performance, "now").mockImplementation(() => clock.clock.monotonicNow());
       startGatewayDiagnosticHeartbeat(
         createTestGatewayScheduler(clock.clock),
         { diagnostics: { enabled: true } },

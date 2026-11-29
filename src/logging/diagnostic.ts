@@ -545,7 +545,7 @@ export function startGatewayDiagnosticHeartbeat(
       startDiagnosticRunActivityTracking();
       startDiagnosticStabilityRecorder();
       installDiagnosticStabilityFatalHook();
-      lastDiagnosticHeartbeatTickAt = scheduler.now();
+      lastDiagnosticHeartbeatTickAt = globalThis.performance.now();
       livenessGraceUntil =
         opts?.startupGraceMs != null && opts.startupGraceMs > 0
           ? scheduler.now() + opts.startupGraceMs
@@ -596,9 +596,11 @@ export function startGatewayDiagnosticHeartbeat(
       opts?.testTimings?.stuckSessionAbortMs ?? resolveStuckSessionAbortMs(stuckSessionWarnMs);
     const compactionSafetyTimeoutMs = resolveCompactionTimeoutMs(heartbeatConfig);
     const now = scheduler.now();
+    // Timer lateness must not follow wall-clock steps; session ages still use scheduler.now().
+    const tickAt = globalThis.performance.now();
     const heartbeatElapsedMs =
-      lastDiagnosticHeartbeatTickAt === undefined ? 0 : now - lastDiagnosticHeartbeatTickAt;
-    lastDiagnosticHeartbeatTickAt = now;
+      lastDiagnosticHeartbeatTickAt === undefined ? 0 : tickAt - lastDiagnosticHeartbeatTickAt;
+    lastDiagnosticHeartbeatTickAt = tickAt;
     const heartbeatOverdueMs = Math.max(0, heartbeatElapsedMs - DIAGNOSTIC_HEARTBEAT_INTERVAL_MS);
     const inStartupGrace = livenessGraceUntil > 0 && now < livenessGraceUntil;
     // Observe ordinary timer jitter at the scheduled tick so it cannot consume
