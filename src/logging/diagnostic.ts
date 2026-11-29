@@ -545,7 +545,7 @@ export function startGatewayDiagnosticHeartbeat(
       startDiagnosticRunActivityTracking();
       startDiagnosticStabilityRecorder();
       installDiagnosticStabilityFatalHook();
-      lastDiagnosticHeartbeatTickAt = globalThis.performance.now();
+      lastDiagnosticHeartbeatTickAt = scheduler.monotonicNow();
       livenessGraceUntil =
         opts?.startupGraceMs != null && opts.startupGraceMs > 0
           ? scheduler.now() + opts.startupGraceMs
@@ -597,7 +597,7 @@ export function startGatewayDiagnosticHeartbeat(
     const compactionSafetyTimeoutMs = resolveCompactionTimeoutMs(heartbeatConfig);
     const now = scheduler.now();
     // Timer lateness must not follow wall-clock steps; session ages still use scheduler.now().
-    const tickAt = globalThis.performance.now();
+    const tickAt = scheduler.monotonicNow();
     const heartbeatElapsedMs =
       lastDiagnosticHeartbeatTickAt === undefined ? 0 : tickAt - lastDiagnosticHeartbeatTickAt;
     lastDiagnosticHeartbeatTickAt = tickAt;
