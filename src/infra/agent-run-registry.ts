@@ -41,6 +41,8 @@ export type { ProjectedAgentRunIndex } from "./agent-run-registry.types.js";
 
 const delegatedAuthorityFailures = new WeakMap<AgentRunDelegatedAuthority, { cause: unknown }>();
 
+export const AGENT_RUN_CONTEXT_TTL_MS = 30 * 60_000;
+
 /** Diagnostic only: a retained failure never restores a released claim. */
 export function readAgentRunDelegatedAuthorityFailure(
   authority: AgentRunDelegatedAuthority,
@@ -719,7 +721,7 @@ export function releaseAgentRunContext(runId: string, claimId: string | undefine
 }
 
 /** Sweeps orphaned run contexts that exceeded the given TTL. */
-export function sweepStaleRunContexts(maxAgeMs = 30 * 60 * 1000): number {
+export function sweepStaleRunContexts(maxAgeMs = AGENT_RUN_CONTEXT_TTL_MS): number {
   const state = getAgentRunRegistryState();
   const now = Date.now();
   let swept = 0;
