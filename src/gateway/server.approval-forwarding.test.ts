@@ -29,7 +29,7 @@ installGatewayTestHooks({ scope: "suite" });
 
 type Delivery = Pick<ChannelOutboundContext, "to" | "text" | "accountId">;
 
-async function checkApprovalForwarding() {
+async function checkApprovalForwarding(mode: "session" | "targets") {
   const capturedRuntime = createDeferred<GatewayNativeApprovalRuntime>();
   const deliveries: Delivery[] = [];
   const plugin: ChannelPlugin = {
@@ -73,15 +73,29 @@ async function checkApprovalForwarding() {
         accounts: { default: {}, ops: {} },
       },
     },
-    approvals: { plugin: { enabled: true, mode: "session" } },
+    approvals: {
+      plugin:
+        mode === "session"
+          ? { enabled: true, mode: "session" }
+          : {
+              enabled: true,
+              mode: "targets",
+              targets: [{ channel: "telegram", to: "123" }],
+            },
+    },
   };
   await writeConfigFile(cfg);
   const sessionKey = "agent:main:telegram:direct:123";
-  testState.sessionStorePath = path.join(resolveStateDir(), "approval-forwarding", "sessions.json");
+  testState.sessionStorePath = path.join(
+    resolveStateDir(),
+    "approval-forwarding",
+    mode,
+    "sessions.json",
+  );
   await writeSessionStore({
     entries: {
       [sessionKey]: {
-        sessionId: "approval-forwarding-session",
+        sessionId: `approval-forwarding-${mode}-session`,
         updatedAt: Date.now(),
         lastChannel: "telegram",
         lastTo: "123",
@@ -143,8 +157,8 @@ async function checkApprovalForwarding() {
       expect(response.ok).toBe(true);
       const { id, status } = expectDefined(response.payload, "pending approval response");
       const prompts = () => deliveries.filter((delivery) => delivery.text.includes(title));
+      expect(status, title).toBe("accepted");
       try {
-        expect(status).toBe("accepted");
         if (forwarded) {
           await vi.waitFor(() => expect(prompts()).not.toHaveLength(0), { timeout: 5_000 });
         }
@@ -153,7 +167,16 @@ async function checkApprovalForwarding() {
           id,
           decision: "deny",
         });
-        expect(resolved.ok, JSON.stringify(resolved.error)).toBe(true);
+        expect(
+          resolved.ok,
+          JSON.stringify({
+            title,
+            status,
+            response: response.payload,
+            prompts: prompts(),
+            error: resolved.error,
+          }),
+        ).toBe(true);
         const activeWork = await waitForGatewayActiveWork(5_000);
         expect(activeWork.drained, JSON.stringify(activeWork.snapshot)).toBe(true);
       }
@@ -166,36 +189,28 @@ async function checkApprovalForwarding() {
         });
       }
     }
-    await expectApprovalDelivery("No native handler", true);
-    const defaultRoute = registerNativeRoute(nativeRuntime, "default");
-    await expectApprovalDelivery("Matching native handler", false);
-    await defaultRoute.stop();
-    await expectApprovalDelivery("Native handler stopped", true);
-
-    await writeConfigFile({
-      ...cfg,
-      approvals: {
-        plugin: {
-          enabled: true,
-          mode: "targets",
-          targets: [{ channel: "telegram", to: "123" }],
+    if (mode === "session") {
+      await expectApprovalDelivery("No native handler", true);
+      const defaultRoute = registerNativeRoute(nativeRuntime, "default");
+      await expectApprovalDelivery("Matching native handler", false);
+      await defaultRoute.stop();
+      await expectApprovalDelivery("Native handler stopped", true);
+    } else {
+      registerNativeRoute(nativeRuntime, "default");
+      await expectApprovalDelivery("Destination defaults to ops", true, "discord");
+      const opsRoute = registerNativeRoute(nativeRuntime, "ops");
+      await expectApprovalDelivery("Destination native handler", false, "discord");
+      await opsRoute.stop();
+      otherGateway = createGatewayInstanceRuntime({
+        getContext: () => {
+          throw new Error("the other Gateway must not receive requests");
         },
-      },
-    });
-    defaultRoute.start();
-    await expectApprovalDelivery("Destination defaults to ops", true, "discord");
-    const opsRoute = registerNativeRoute(nativeRuntime, "ops");
-    await expectApprovalDelivery("Destination native handler", false, "discord");
-    await opsRoute.stop();
-    otherGateway = createGatewayInstanceRuntime({
-      getContext: () => {
-        throw new Error("the other Gateway must not receive requests");
-      },
-      getMethodRegistry: () => createGatewayMethodRegistry([]),
-      isDispatchAvailable: () => true,
-    });
-    registerNativeRoute(otherGateway.nativeApprovals, "ops");
-    await expectApprovalDelivery("Other Gateway native handler", true, "discord");
+        getMethodRegistry: () => createGatewayMethodRegistry([]),
+        isDispatchAvailable: () => true,
+      });
+      registerNativeRoute(otherGateway.nativeApprovals, "ops");
+      await expectApprovalDelivery("Other Gateway native handler", true, "discord");
+    }
   } finally {
     await Promise.all(reporters.map((reporter) => reporter.stop()));
     otherGateway?.close();
@@ -204,8 +219,13 @@ async function checkApprovalForwarding() {
   }
 }
 
+// rpcReq republishes the fixture config before every call. Keep mode changes outside
+// a live Gateway so request and resolution use the same approval owner and policy.
 it("uses the owning native runtime and destination account for approval forwarding", () =>
   withEnvAsync(
     { OPENCLAW_SKIP_CHANNELS: undefined, OPENCLAW_SKIP_PROVIDERS: undefined },
-    checkApprovalForwarding,
+    async () => {
+      await checkApprovalForwarding("session");
+      await checkApprovalForwarding("targets");
+    },
   ));
