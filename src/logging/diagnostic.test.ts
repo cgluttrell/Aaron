@@ -272,7 +272,6 @@ describe("stuck session diagnostics threshold", () => {
     "reports $name without inventing ownerless recovery",
     async ({ progressAt, tickAt, warns }) => {
       const clock = createGatewaySchedulerClock(0);
-      vi.spyOn(performance, "now").mockImplementation(() => clock.clock.monotonicNow());
       startGatewayDiagnosticHeartbeat(
         createTestGatewayScheduler(clock.clock),
         { diagnostics: { enabled: true } },
