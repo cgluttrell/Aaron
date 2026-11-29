@@ -605,7 +605,7 @@ export function createReplyOperation(params: CreateReplyOperationParams): ReplyO
       detachUpstreamAbort();
       watchdog.beginFinalization();
     },
-    retainFailureUntilComplete() {},
+    retainFailureUntilComplete() {}, // Published SDK opt-in; controller failures already retain custody until complete().
     yield() {
       const before = state;
       apply({ type: "yield" });
