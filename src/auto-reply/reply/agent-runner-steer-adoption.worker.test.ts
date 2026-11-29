@@ -198,8 +198,8 @@ it("discards a backend-refused steer after its source authority is revoked", asy
       },
     });
     const { operation, fingerprint } = await prepareOperation(run);
-    const entered = createDeferred<void>();
-    const release = createDeferred<void>();
+    const entered = createDeferred();
+    const release = createDeferred();
     attachSteerBackend(operation, fingerprint, {
       async queueMessage() {
         throw new Error("Expected awaited steering");
