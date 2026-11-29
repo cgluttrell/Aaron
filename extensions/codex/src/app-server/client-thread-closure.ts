@@ -28,7 +28,12 @@ export function ensureCodexAppServerThreadClosureTracking(client: CodexAppServer
       typeof params === "object" && params !== null && "threadId" in params
         ? params.threadId
         : undefined;
-    if (notification.method === "thread/closed" && typeof threadId === "string") {
+    if (
+      (notification.method === "thread/archived" ||
+        notification.method === "thread/deleted" ||
+        notification.method === "thread/closed") &&
+      typeof threadId === "string"
+    ) {
       recordCodexAppServerThreadClosed(client, threadId);
     }
   });

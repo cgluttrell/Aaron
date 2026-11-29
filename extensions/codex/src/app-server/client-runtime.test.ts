@@ -657,35 +657,39 @@ it("keeps a failed unpin eviction owned until its original subscription can be r
   );
 });
 
-it("discards only the exact thread after thread/closed", async () => {
-  const method = "thread/closed";
-  const { client, send } = createRuntimeHarness();
-  const thread = liveThread(client, "thread-a");
-  await thread.retain();
-  await retainCodexAppServerLiveThread(client, "thread-b");
-  const invalidated = vi.fn();
-  const ownership = await thread.claim(invalidated);
-  expect(ownership).toBeDefined();
-  await thread.retain(ownership?.release);
-  let notifications = 0;
-  const notificationObserved = new Promise<void>((resolve) => {
-    client.addNotificationHandler((notification) => {
-      if (notification.method === method && ++notifications === 2) {
-        resolve();
-      }
+it.each(["thread/archived", "thread/deleted", "thread/closed"])(
+  "discards only the exact thread after %s",
+  async (method) => {
+    const { client, send } = createRuntimeHarness();
+    const thread = liveThread(client, "thread-a");
+    await thread.retain();
+    await retainCodexAppServerLiveThread(client, "thread-b");
+    const invalidated = vi.fn();
+    const ownership = await thread.claim(invalidated);
+    expect(ownership).toBeDefined();
+    await thread.retain(ownership?.release);
+    let notifications = 0;
+    const notificationObserved = new Promise<void>((resolve) => {
+      client.addNotificationHandler((notification) => {
+        if (notification.method === method && ++notifications === 2) {
+          resolve();
+        }
+      });
     });
-  });
 
-  send({ method, params: { threadId: "thread-a" } });
-  send({ method, params: { threadId: "thread-a" } });
-  await notificationObserved;
-  expect(invalidated).toHaveBeenCalledOnce();
-  expect(wasCodexAppServerThreadClosed(client, "thread-a")).toBe(true);
-  await expect(thread.consume()).resolves.toBeUndefined();
-  await expect(consumeCodexAppServerLiveThread(client, "thread-b")).resolves.toEqual(liveOwnership);
-  await expect(retainCodexAppServerLiveThread(client, "thread-a")).resolves.toBe(true);
-  expect(wasCodexAppServerThreadClosed(client, "thread-a")).toBe(false);
-});
+    send({ method, params: { threadId: "thread-a" } });
+    send({ method, params: { threadId: "thread-a" } });
+    await notificationObserved;
+    expect(invalidated).toHaveBeenCalledOnce();
+    expect(wasCodexAppServerThreadClosed(client, "thread-a")).toBe(true);
+    await expect(thread.consume()).resolves.toBeUndefined();
+    await expect(consumeCodexAppServerLiveThread(client, "thread-b")).resolves.toEqual(
+      liveOwnership,
+    );
+    await expect(retainCodexAppServerLiveThread(client, "thread-a")).resolves.toBe(true);
+    expect(wasCodexAppServerThreadClosed(client, "thread-a")).toBe(false);
+  },
+);
 
 it("keeps the exact retained owner when a same-build plugin module copy resumes the client", async () => {
   const { client } = createClientHarness();
