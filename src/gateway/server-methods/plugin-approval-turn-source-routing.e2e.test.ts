@@ -280,6 +280,9 @@ describe("plugin.approval.request delivery routing (real gateway)", () => {
         decision: "deny",
       }),
     ).resolves.toMatchObject({ ok: true });
+    await expect(
+      requester.request("plugin.approval.waitDecision", { id: (pending as { id: string }).id }),
+    ).resolves.toMatchObject({ id: (pending as { id: string }).id, decision: "deny" });
   });
 
   it("routes a plugin tool approval only to the host-selected reviewer device", async () => {
