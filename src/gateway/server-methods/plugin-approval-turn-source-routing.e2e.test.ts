@@ -12,7 +12,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GATEWAY_CLIENT_CAPS } from "../../../packages/gateway-protocol/src/client-info.js";
-import { clearConfigCache, clearRuntimeConfigSnapshot } from "../../config/config.js";
+import {
+  clearConfigCache,
+  clearRuntimeConfigSnapshot,
+  writeConfigFile,
+} from "../../config/config.js";
+import { getRuntimeConfig } from "../../config/io.js";
 import { clearSessionStoreCacheForTest } from "../../config/sessions/store-writer-state.js";
 import { createDeferredCore } from "../../shared/deferred.js";
 import { captureEnv, deleteTestEnvValue, setTestEnvValue } from "../../test-utils/env.js";
@@ -73,6 +78,7 @@ describe("plugin.approval.request delivery routing (real gateway)", () => {
     await fs.writeFile(
       configPath,
       JSON.stringify({
+        approvals: { plugin: { enabled: true, mode: "session" } },
         plugins: {
           enabled: true,
           allow: ["approval-route-probe"],
@@ -243,6 +249,37 @@ describe("plugin.approval.request delivery routing (real gateway)", () => {
       id: (result as { id: string }).id,
       decision: "allow-once",
     });
+  });
+
+  it("retains a pending plugin approval across an approvals.plugin config reload", async () => {
+    approvalClient = await connectApprovalClient();
+    const configPath = path.join(tempHome, ".openclaw", "openclaw.json");
+    const sourceConfig = JSON.parse(await fs.readFile(configPath, "utf8"));
+    expect(getRuntimeConfig().approvals?.plugin?.mode).toBe("session");
+
+    const pending = await requester.request("plugin.approval.request", {
+      pluginId: "test-plugin",
+      title: "Approval across reload",
+      description: "No effect; config reload approval test only",
+      twoPhase: true,
+      timeoutMs: 60_000,
+    });
+    expect(pending).toMatchObject({ status: "accepted", id: expect.stringMatching(/^plugin:/) });
+
+    await writeConfigFile(
+      {
+        ...sourceConfig,
+        approvals: { plugin: { enabled: true, mode: "targets", targets: [] } },
+      },
+      { runtimeRefresh: { requireImmediateApplication: true } },
+    );
+    await expect.poll(() => getRuntimeConfig().approvals?.plugin?.mode).toBe("targets");
+    await expect(
+      approvalClient.request("plugin.approval.resolve", {
+        id: (pending as { id: string }).id,
+        decision: "deny",
+      }),
+    ).resolves.toMatchObject({ ok: true });
   });
 
   it("routes a plugin tool approval only to the host-selected reviewer device", async () => {
