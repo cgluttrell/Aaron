@@ -2033,6 +2033,16 @@ jobs:
           run_check bun-status bun openclaw.mjs status --json --timeout 1
           finish_checks
 
+      - name: Verify pending plugin approval survives managed config reload
+        if: ${{ !cancelled() && (steps.dist_build.outcome == 'success' || steps.dist_build_cache.outputs.cache-hit == 'true') && needs.preflight.outputs.frozen_target != 'true' }}
+        env:
+          OPENCLAW_E2E_USE_PREBUILT_DIST: "1"
+          OPENCLAW_VITEST_WORKER_CACHE: "1"
+          OPENCLAW_VITEST_MAX_WORKERS: "1"
+        run: |
+          node scripts/run-vitest.mjs run --config test/vitest/vitest.e2e.config.ts \
+            src/gateway/server-methods/plugin-approval-turn-source-routing.e2e.test.ts
+
       - name: Verify built browser native host
         if: ${{ !cancelled() && (steps.dist_build.outcome == 'success' || steps.dist_build_cache.outputs.cache-hit == 'true') && needs.preflight.outputs.run_browser_native_host == 'true' && (needs.preflight.outputs.frozen_target != 'true' || hashFiles('extensions/browser/src/browser/extension-install.native-host.e2e.test.ts') != '') }}
         env:
