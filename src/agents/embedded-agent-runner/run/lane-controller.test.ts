@@ -31,7 +31,7 @@ import { createTestAdmittedRunContext } from "../../admitted-run-context.test-su
 import { detachActiveEmbeddedRun, attachActiveEmbeddedRun } from "../runs.js";
 import { createEmbeddedRunHandle } from "../runs.test-support.js";
 import { outsideExecutionCapacity } from "./execution-capacity.js";
-import { GLOBAL_LANE_START_DEADLINE_MS } from "./lane-controller.js";
+import { GLOBAL_LANE_START_DEADLINE_MS } from "./lane-controller.constants.js";
 import { createLaneControllerFixture } from "./lane-controller.test-support.js";
 import { EMBEDDED_RUN_LANE_TIMEOUT_GRACE_MS as GRACE_MS } from "./lane-runtime.js";
 import type { RunEmbeddedAgentParams } from "./params.js";

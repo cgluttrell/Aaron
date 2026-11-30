@@ -10,7 +10,6 @@ import {
 } from "../../../infra/agent-events.js";
 import { registerAgentRunCapacityWait } from "../../../infra/agent-run-capacity-wait.js";
 import {
-  AGENT_RUN_CONTEXT_TTL_MS,
   claimAgentRunContext,
   getAgentRunContext,
   retainQueuedAgentRunContext,
@@ -48,6 +47,7 @@ import {
 } from "../../session-placement-forced-terminal-settlement.js";
 import type { EmbeddedAgentRunResult } from "../types.js";
 import { withReleasableExecutionCapacity } from "./execution-capacity.js";
+import { GLOBAL_LANE_START_DEADLINE_MS } from "./lane-controller.constants.js";
 import {
   EMBEDDED_RUN_LANE_TIMEOUT_GRACE_MS,
   resolveEmbeddedRunLaneTimeoutMs,
@@ -58,12 +58,6 @@ import type { RunEmbeddedAgentParams } from "./params.js";
 import { claimAgentSessionWriter } from "./session-bootstrap.js";
 
 type LaneParams = RunEmbeddedAgentParams & { sessionFile: string };
-
-// A granted slot may still be blocked on writer claim or placement admission.
-// This is separate from the unbounded wait for capacity that has not been granted.
-const GLOBAL_LANE_START_DEADLINE_MARGIN_MS = 60_000;
-export const GLOBAL_LANE_START_DEADLINE_MS =
-  AGENT_RUN_CONTEXT_TTL_MS + GLOBAL_LANE_START_DEADLINE_MARGIN_MS;
 
 export function createEmbeddedRunLaneController<TParams extends LaneParams>(options: {
   getLifecycleGeneration: () => string;

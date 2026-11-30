@@ -4,7 +4,7 @@
 // command queue, operation, and diagnostic recovery path are real.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestAdmittedRunContext } from "../agents/admitted-run-context.test-support.js";
-import { GLOBAL_LANE_START_DEADLINE_MS } from "../agents/embedded-agent-runner/run/lane-controller.js";
+import { GLOBAL_LANE_START_DEADLINE_MS } from "../agents/embedded-agent-runner/run/lane-controller.constants.js";
 import { createLaneControllerFixture } from "../agents/embedded-agent-runner/run/lane-controller.test-support.js";
 import type { RunEmbeddedAgentParams } from "../agents/embedded-agent-runner/run/params.js";
 import { installSessionPlacementAdmissionProvider } from "../agents/session-placement-admission.js";
