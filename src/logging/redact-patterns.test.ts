@@ -5,6 +5,33 @@ import { AWS_SECRET_ACCESS_KEY_MATCHER, DEFAULT_REDACT_PATTERNS } from "./redact
 import { redactSensitiveFieldValue, redactSensitiveText, resolveRedactOptions } from "./redact.js";
 
 describe("default pattern table", () => {
+  it("masks synthetic MC actor headers and MC_API_TOKEN assignments in plain and escaped forms", () => {
+    const actor = `mcat1.00000000-0000-4000-8000-000000000000.${"X".repeat(43)}`;
+    const api = "synthetic-only-api-token-1234567890";
+    const opaqueHeader = "synthetic-opaque-header-value-1234567890";
+    const dashEndingActor = `${actor.slice(0, -1)}-`;
+    for (const input of [
+      `X-MC-Actor-Token: ${actor}`,
+      `{"x-mc-actor-token":"${actor}"}`,
+      String.raw`{\"x-mc-actor-token\":\"${actor}\"}`,
+      String.raw`{\\\"x-mc-actor-token\\\":\\\"${actor}\\\"}`,
+      `MC_API_TOKEN=${api}`,
+      `MC_API_TOKEN="${api}"`,
+      `const token = "${actor}";`,
+      `const token = "${dashEndingActor}";`,
+    ]) {
+      expect(redactSensitiveText(input, { mode: "tools" }), input).not.toContain(actor);
+      expect(redactSensitiveText(input, { mode: "tools" }), input).not.toContain(api);
+      expect(redactSensitiveText(input, { mode: "tools" }), input).not.toContain(dashEndingActor);
+    }
+    for (const input of [
+      `X-MC-Actor-Token: ${opaqueHeader}`,
+      `{"x-mc-actor-token":"${opaqueHeader}"}`,
+      String.raw`{\"x-mc-actor-token\":\"${opaqueHeader}\"}`,
+    ]) {
+      expect(redactSensitiveText(input, { mode: "tools" }), input).not.toContain(opaqueHeader);
+    }
+  });
   it.each(["--token", "--password", "--api-key", "--security-code"])(
     "masks a standalone spaced %s argument without another field delimiter",
     (flag) => {

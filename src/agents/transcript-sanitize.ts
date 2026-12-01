@@ -7,6 +7,8 @@ import {
   sanitizeInlineImageDataUrlForStorage,
 } from "@openclaw/media-core/inline-image-data-url";
 import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
+import { MISSION_CONTROL_REDACT_PATTERNS } from "../logging/redact-patterns.js";
+import { redactSensitiveText } from "../logging/redact.js";
 import type { AgentMessage } from "./runtime/index.js";
 
 const isImageMimeType = (value: unknown): value is string =>
@@ -446,6 +448,13 @@ function sanitizeTranscriptStructuredValue(
     seen.delete(value);
     return changed ? sanitized : value;
   }
+  if (typeof value === "string") {
+    // This includes code-mode arguments.input and nested/escaped source strings.
+    // Do not preserve executable syntax at the expense of persisting credentials.
+    return /mcat1\.|x-mc-actor-token|MC_API_TOKEN/i.test(value)
+      ? redactSensitiveText(value, { mode: "tools", patterns: MISSION_CONTROL_REDACT_PATTERNS })
+      : value;
+  }
   if (!value || typeof value !== "object") {
     return value;
   }
@@ -559,7 +568,7 @@ function sanitizeTranscriptStructuredValue(
   return next ?? value;
 }
 
-/** Normalize transcript images and provider replay metadata without changing source text. */
+/** Normalize media/replay metadata and mask MC credentials before transcript persistence. */
 export function sanitizeTranscriptMessage(message: AgentMessage): AgentMessage {
   return sanitizeTranscriptStructuredValue(
     message,

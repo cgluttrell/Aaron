@@ -1,4 +1,6 @@
 import { expect, it } from "vitest";
+import { MISSION_CONTROL_REDACT_PATTERNS } from "../logging/redact-patterns.js";
+import { redactSensitiveText } from "../logging/redact.js";
 import { castAgentMessage } from "./test-helpers/agent-message-fixtures.js";
 import { sanitizeTranscriptMessage } from "./transcript-sanitize.js";
 
@@ -18,6 +20,9 @@ const replay = {
 };
 
 const sanitize = (message: unknown) => sanitizeTranscriptMessage(castAgentMessage(message));
+const syntheticActorToken = `mcat1.00000000-0000-4000-8000-000000000000.${"X".repeat(43)}`;
+const syntheticApiToken = "synthetic-only-api-token-1234567890";
+const syntheticOpaqueActorHeader = "synthetic-opaque-header-value-1234567890";
 function sanitizeAssistant(content: unknown[], overrides: Record<string, unknown> = {}) {
   return sanitize({ role: "assistant", ...route, content, ...overrides });
 }
@@ -40,6 +45,57 @@ function compactedWindow(content: unknown) {
   const message = { type: "message", role: "user", content: [content] };
   return { state: "ready", output: JSON.stringify([message, compaction], null, 2) };
 }
+
+it("masks MC credentials in shell, code-mode, dispatch, and nested escaped input", () => {
+  const code = `const args = {input: "X-MC-Actor-Token: ${syntheticActorToken}"};\nconst safe = 2 + 2;`;
+  const message = sanitize({
+    role: "assistant",
+    content: [
+      toolCall(`curl -H 'X-MC-Actor-Token: ${syntheticActorToken}'`),
+      { type: "toolCall", id: "code", name: "exec", arguments: { input: code } },
+      text(`Dispatch: use ${syntheticActorToken} and MC_API_TOKEN=${syntheticApiToken}`),
+      text(`X-MC-Actor-Token: ${syntheticOpaqueActorHeader}`),
+      {
+        type: "toolCall",
+        id: "nested",
+        name: "exec",
+        arguments: { input: JSON.stringify({ code }) },
+      },
+    ],
+  });
+  const persisted = JSON.stringify(message);
+  expect(persisted).not.toContain(syntheticActorToken);
+  expect(persisted).not.toContain(syntheticApiToken);
+  expect(persisted).not.toContain(syntheticOpaqueActorHeader);
+  expect(persisted).toContain("const safe = 2 + 2");
+  expect(persisted).toContain("curl -H");
+  const redactedCode = (message as { content: Array<{ arguments?: { input?: string } }> })
+    .content[1]?.arguments?.input;
+  expect(redactedCode).toBeDefined();
+  expect(() => new Function(redactedCode!)).not.toThrow();
+  expect(sanitize({ role: "assistant", content: [text("const safe = 2 + 2")] })).toHaveProperty(
+    "content.0.text",
+    "const safe = 2 + 2",
+  );
+  const nonSecretAssignment = "MC_API_TOKEN = process.env.MC_API_TOKEN;";
+  expect(sanitize({ role: "assistant", content: [text(nonSecretAssignment)] })).toHaveProperty(
+    "content.0.text",
+    nonSecretAssignment,
+  );
+});
+
+it("proves the code-mode fixture leaks when the actor format rule is removed", () => {
+  const input = `const actor = "${syntheticActorToken}";`;
+  const withoutActorPattern = MISSION_CONTROL_REDACT_PATTERNS.filter(
+    (pattern) => !String(pattern).includes("mcat1"),
+  );
+  expect(redactSensitiveText(input, { mode: "tools", patterns: withoutActorPattern })).toContain(
+    syntheticActorToken,
+  );
+  expect(
+    redactSensitiveText(input, { mode: "tools", patterns: MISSION_CONTROL_REDACT_PATTERNS }),
+  ).not.toContain(syntheticActorToken);
+});
 
 it("preserves secret-shaped text, tool arguments, details, and sender metadata", () => {
   const source = "API_TOKEN = computeToken()\nAPI_KEY=sk-abcdef1234567890xyz";

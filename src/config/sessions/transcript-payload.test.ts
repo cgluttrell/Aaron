@@ -4,6 +4,8 @@ import { sql } from "kysely";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { observeSqliteReadSql } from "../../../test/helpers/sqlite-statement-execution-counter.js";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import { castAgentMessage } from "../../agents/test-helpers/agent-message-fixtures.js";
+import { sanitizeTranscriptMessage } from "../../agents/transcript-sanitize.js";
 import { jsonValid } from "../../infra/database-engine/json-values.js";
 import { executeSqliteQueryTakeFirstSync, getNodeSqliteKysely } from "../../infra/kysely-sync.js";
 import { openNodeSqliteDatabase } from "../../infra/node-sqlite.js";
@@ -118,6 +120,33 @@ function compressedRecord(bytes: Uint8Array, rawBytes = bytes.byteLength): Paylo
 }
 
 describe("transcript payload storage boundary", () => {
+  it("round-trips redacted code-mode input through a zstd transcript payload", () => {
+    using database = openNodeSqliteDatabase(":memory:");
+    admitSqliteSchema(database);
+    const actor = `mcat1.00000000-0000-4000-8000-000000000000.${"X".repeat(43)}`;
+    const message = sanitizeTranscriptMessage(
+      castAgentMessage({
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "code",
+            name: "exec",
+            arguments: {
+              input: `const token = "${actor}";\n${"const safe = 2 + 2;\n".repeat(256)}`,
+            },
+          },
+        ],
+      }),
+    );
+    const eventJson = JSON.stringify({ type: "message", message });
+    const prepared = prepareTranscriptPayload(database, eventJson);
+    expect(prepared.event_zstd).toBeInstanceOf(Uint8Array);
+    const restored = readTranscriptPayload(prepared);
+    expect(restored).not.toContain(actor);
+    expect(restored).toContain("const safe = 2 + 2");
+    expect(JSON.parse(restored!)).toEqual({ type: "message", message });
+  });
   it("prepares UTF-8 frames without decoding a duplicate event string", () => {
     using database = openNodeSqliteDatabase(":memory:");
     admitSqliteSchema(database);
