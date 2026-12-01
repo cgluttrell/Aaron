@@ -74,6 +74,9 @@ it.runIf(["darwin", "linux"].includes(process.platform)).concurrent.for([
   ["release-identity", "release tag mismatch"],
   ["release-artifact", "release artifact differs from pin"],
   ["release-archive-checksum", "sha256 mismatch"],
+  ["http-618-once", ""],
+  ["http-618-always", "curl: (22)"],
+  ["http-404-always", "curl: (22)"],
 ] as const)(
   "admits only pinned native payloads: %s",
   ([scenario, expectedError], { command, expect }) =>
@@ -104,7 +107,16 @@ it.runIf(["darwin", "linux"].includes(process.platform)).concurrent.for([
         const binary = binaries[scenario === "architecture" ? otherArch : arch];
         await write(executable, binary);
         const archive = file(`downloads/${asset}`);
-        await run("/usr/bin/zip", ["-q", archive, executable]);
+        if (process.platform === "darwin") {
+          await run("/usr/bin/zip", ["-q", archive, executable]);
+        } else {
+          await run("/usr/bin/python3", [
+            "-c",
+            "import sys,zipfile; zipfile.ZipFile(sys.argv[1], 'w').write(sys.argv[2], sys.argv[2])",
+            archive,
+            executable,
+          ]);
+        }
         const archiveBytes = await readFile(archive);
         await write(
           `.cache/openclaw-bun/${tag}/${asset}`,
@@ -153,9 +165,33 @@ it.runIf(["darwin", "linux"].includes(process.platform)).concurrent.for([
         "tools/curl",
         `#!/bin/bash
 set -euo pipefail
-printf 'download\\n' >> "$fixture_curl_log"
-while [[ "$1" != --output ]]; do shift; done
-cp "$fixture_downloads/$(basename "$2")" "$2"
+retry_all=false
+retries=0
+output=""
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --retry-all-errors) retry_all=true ;;
+    --retry) retries="$2"; shift ;;
+    --output) output="$2"; shift ;;
+  esac
+  shift
+done
+asset="$(basename "$output")"
+for ((attempt = 0; attempt <= retries; attempt++)); do
+  printf 'download\\n' >> "$fixture_curl_log"
+  if [[ "$asset" == SHA256SUMS ]] && {
+    [[ "$fixture_scenario" == http-618-always ]] ||
+    [[ "$fixture_scenario" == http-404-always ]] ||
+    { [[ "$fixture_scenario" == http-618-once ]] && ((attempt == 0)); }
+  }; then
+    if [[ "$fixture_scenario" == http-404-always ]]; then status=404; else status=618; fi
+    echo "curl: (22) The requested URL returned error: $status" >&2
+    if [[ "$retry_all" == true ]] && ((attempt < retries)); then continue; fi
+    exit 22
+  fi
+  cp "$fixture_downloads/$asset" "$output"
+  exit 0
+done
 `,
         0o755,
       );
@@ -171,16 +207,32 @@ cp "$fixture_downloads/$(basename "$2")" "$2"
             TMPDIR: root,
             fixture_downloads: file("downloads"),
             fixture_curl_log: curlLog,
+            fixture_scenario: scenario,
             HOME: root,
           },
         },
       );
       const downloadsMade = await readFile(curlLog, "utf8");
-      expect(downloadsMade).toBe("download\ndownload\n" + (redownload ? "download\n" : ""));
+      expect(downloadsMade).toBe(
+        "download\n".repeat(
+          ["http-618-always", "http-404-always"].includes(scenario)
+            ? 4
+            : scenario === "http-618-once"
+              ? 3
+              : redownload
+                ? 3
+                : 2,
+        ),
+      );
       if (expectedError) {
         expect(result.status).not.toBe(0);
         expect(result.stderr).toContain(expectedError);
         expect(await readFile(bun, "utf8")).toBe("previous runtime");
+        if (scenario.startsWith("http-")) {
+          await expect(stat(file("runtime/bun-manifest.json"))).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+        }
         return;
       }
       expect(result.status, result.stderr).toBe(0);
