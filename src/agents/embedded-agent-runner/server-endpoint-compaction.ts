@@ -74,12 +74,12 @@ export async function attemptServerEndpointCompaction(params: {
       );
       return undefined;
     }
-    // Retained windows must already contain canonical image payloads.
-    const windowSource = findEndpointWindowNormalizationSource(params);
+    // Retained windows must already contain canonical transcript payloads.
+    const windowSource = findEndpointWindowSanitizationSource(params);
     if (windowSource) {
       log.warn(
-        `Responses compact endpoint skipped: its ${windowSource} would require image ` +
-          "normalization in the stored window; using client compaction",
+        `Responses compact endpoint skipped: its ${windowSource} would require transcript ` +
+          "sanitization in the stored window; using client compaction",
       );
       return undefined;
     }
@@ -140,7 +140,7 @@ export async function attemptServerEndpointCompaction(params: {
       normalized.role !== "assistant" ||
       !isDeepStrictEqual(normalized.providerReplay, replacement.providerReplay)
     ) {
-      throw new Error("Responses compact endpoint window requires image normalization");
+      throw new Error("Responses compact endpoint window requires transcript sanitization");
     }
     await withSessionManagerWrite(params.sessionManager, async () => {
       params.requestOptions.signal?.throwIfAborted();
@@ -176,8 +176,8 @@ export async function attemptServerEndpointCompaction(params: {
   }
 }
 
-/** Name the first request source the endpoint may retain that image normalization would rewrite. */
-function findEndpointWindowNormalizationSource(params: {
+/** Name the first request source the endpoint may retain that transcript sanitization would rewrite. */
+function findEndpointWindowSanitizationSource(params: {
   model: Parameters<typeof supportsNativeOpenAIResponsesEndpoint>[0];
   context: { systemPrompt: string; messages: readonly AgentMessage[] };
 }): "system prompt" | "user message" | undefined {
