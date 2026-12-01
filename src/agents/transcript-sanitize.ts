@@ -7,7 +7,7 @@ import {
   sanitizeInlineImageDataUrlForStorage,
 } from "@openclaw/media-core/inline-image-data-url";
 import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
-import { MISSION_CONTROL_REDACT_PATTERNS } from "../logging/redact-patterns.js";
+import { MISSION_CONTROL_TRANSCRIPT_REDACT_PATTERNS } from "../logging/redact-patterns.js";
 import { redactSensitiveText } from "../logging/redact.js";
 import type { AgentMessage } from "./runtime/index.js";
 
@@ -451,8 +451,11 @@ function sanitizeTranscriptStructuredValue(
   if (typeof value === "string") {
     // This includes code-mode arguments.input and nested/escaped source strings.
     // Do not preserve executable syntax at the expense of persisting credentials.
-    return /mcat1\.|x-mc-actor-token|MC_API_TOKEN/i.test(value)
-      ? redactSensitiveText(value, { mode: "tools", patterns: MISSION_CONTROL_REDACT_PATTERNS })
+    return /mcat\d\.|x-mc-actor-token|MC_API_TOKEN|Authorization/i.test(value)
+      ? redactSensitiveText(value, {
+          mode: "tools",
+          patterns: MISSION_CONTROL_TRANSCRIPT_REDACT_PATTERNS,
+        })
       : value;
   }
   if (!value || typeof value !== "object") {

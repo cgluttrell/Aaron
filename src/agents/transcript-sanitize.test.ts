@@ -22,6 +22,13 @@ const replay = {
 
 const sanitize = (message: unknown) => sanitizeTranscriptMessage(castAgentMessage(message));
 const syntheticActorToken = `mcat1.00000000-0000-4000-8000-000000000000.${"X".repeat(43)}`;
+const syntheticActorFamilies = [
+  `mcat1.00000000-0000-4000-8000-000000000000.${"A".repeat(43)}`,
+  `mcat2.00000000-0000-4000-8000-000000000000.${"B".repeat(43)}`,
+  `mcat3.00000000-0000-4000-8000-000000000001.00000000-0000-4000-8000-000000000002.1764547200000.closeout-evidence.${"C".repeat(43)}`,
+  `mcat4.00000000-0000-4000-8000-000000000001.00000000-0000-4000-8000-000000000002.00000000-0000-4000-8000-000000000003.1764547200000.1764549000000.${"D".repeat(43)}`,
+  `mcat5.00000000-0000-4000-8000-000000000001.00000000-0000-4000-8000-000000000002.1764547200000.1764547500000.foreman-owner.${"E".repeat(43)}`,
+];
 const syntheticApiToken = "synthetic-only-api-token-1234567890";
 const syntheticOpaqueActorHeader = "synthetic-opaque-header-value-1234567890";
 function sanitizeAssistant(content: unknown[], overrides: Record<string, unknown> = {}) {
@@ -85,10 +92,75 @@ it("masks MC credentials in shell, code-mode, dispatch, and nested escaped input
   );
 });
 
+it.each(syntheticActorFamilies)(
+  "redacts MC actor family tokens across transcript routes",
+  (token) => {
+    const messages = [
+      { role: "user", content: `Prompt ${token}` },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "code",
+            name: "exec",
+            arguments: { input: `const actor = "${token}";` },
+          },
+          {
+            type: "toolCall",
+            id: "escaped",
+            name: "exec",
+            arguments: { input: JSON.stringify({ code: `const actor = "${token}";` }) },
+          },
+          { type: "thinking", thinking: `Actor ${token}` },
+        ],
+      },
+      { role: "toolResult", content: [text(`Result ${token}`)] },
+    ];
+    for (const message of messages) {
+      expect(JSON.stringify(sanitize(message))).not.toContain(token);
+    }
+  },
+);
+
+it("redacts MC API transport forms without consuming identifier expressions", () => {
+  for (const code of [
+    '{"x-mc-actor-token": process.env.MC_ACTOR_TOKEN};',
+    '{"x-mc-actor-token": actorToken};',
+    '{"MC_API_TOKEN": process.env.MC_API_TOKEN};',
+    'os.environ["MC_API_TOKEN"] = process.env.MC_API_TOKEN',
+  ]) {
+    expect(sanitize({ role: "assistant", content: [text(code)] })).toHaveProperty(
+      "content.0.text",
+      code,
+    );
+  }
+  const api = syntheticApiToken;
+  for (const input of [
+    `{"MC_API_TOKEN":"${api}"}`,
+    `os.environ["MC_API_TOKEN"] = "${api}"`,
+    `Authorization: Bearer ${api}`,
+    String.raw`{\"MC_API_TOKEN\":\"${api}\"}`,
+  ]) {
+    expect(JSON.stringify(sanitize({ role: "user", content: input }))).not.toContain(api);
+  }
+});
+
+it("sabotage: narrowing the prefilter to mcat1 leaks the mcat4 fixture", () => {
+  const token = syntheticActorFamilies[3]!;
+  const input = `const actor = "${token}";`;
+  const narrowPrefilter = /mcat1\.|x-mc-actor-token|MC_API_TOKEN/i;
+  expect(narrowPrefilter.test(input)).toBe(false);
+  expect(
+    redactSensitiveText(input, { mode: "tools", patterns: MISSION_CONTROL_REDACT_PATTERNS }),
+  ).not.toContain(token);
+  expect(JSON.stringify(sanitize({ role: "user", content: input }))).not.toContain(token);
+});
+
 it("proves the code-mode fixture leaks when the actor format rule is removed", () => {
   const input = `const actor = "${syntheticActorToken}";`;
   const withoutActorPattern = MISSION_CONTROL_REDACT_PATTERNS.filter(
-    (pattern) => typeof pattern !== "string" || !pattern.includes("mcat1"),
+    (pattern) => typeof pattern !== "string" || !pattern.includes("mcat\\d"),
   );
   expect(redactSensitiveText(input, { mode: "tools", patterns: withoutActorPattern })).toContain(
     syntheticActorToken,

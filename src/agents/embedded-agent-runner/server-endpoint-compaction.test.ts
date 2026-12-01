@@ -160,6 +160,19 @@ it.each([
 });
 
 describe("attemptServerEndpointCompaction", () => {
+  it("uses client compaction when an MC dispatch token would survive in the retained window", async () => {
+    const warn = vi.spyOn(log, "warn").mockClear();
+    const actor = `mcat4.${"0".repeat(36)}.${"1".repeat(36)}.${"2".repeat(36)}.1764547200000.1764549000000.${"X".repeat(43)}`;
+    const session = createSession(model, undefined, `X-MC-Actor-Token: ${actor}`);
+    const { result } = attempt({}, session);
+    await expect(result).resolves.toBeUndefined();
+    expect(requestPreparedCompactionMock).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      "Responses compact endpoint skipped: its user message would require transcript " +
+        "sanitization in the stored window; using client compaction",
+    );
+  });
+
   it.each([
     { trigger: "manual", throws: false, model },
     { trigger: "manual", throws: true, model },
