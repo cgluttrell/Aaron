@@ -214,6 +214,7 @@ const historyProfiles: {
       RELEASE_GATE: "true",
       DISPATCH_ID: "",
       TARGET_CONTEXT_REF: "",
+      TARGET_REF: "",
       WORKFLOW_REVISION: harness,
     },
     target: "+refs/pull/17/merge:refs/remotes/origin/release-gate-merge",
