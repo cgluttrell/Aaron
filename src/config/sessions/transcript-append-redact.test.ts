@@ -38,6 +38,23 @@ describe("appendExactAssistantMessageToSessionTranscript - source fidelity", () 
     return scope;
   }
 
+  it("redacts synthetic MC credentials before the SQLite transcript append", async () => {
+    const scope = await seedSessionEntry();
+    const actor = `mcat1.00000000-0000-4000-8000-000000000000.${"X".repeat(43)}`;
+    const code = `const actor = "${actor}";\nconst safe = 2 + 2;`;
+    const result = await appendExactAssistantMessageToSessionTranscript({
+      ...scope,
+      config: {},
+      message: createExactAssistantMessage({
+        content: [{ type: "toolCall", id: "code", name: "exec", arguments: { input: code } }],
+      }),
+    });
+    expect(result.ok).toBe(true);
+    const stored = JSON.stringify(await readStoredMessages(scope));
+    expect(stored).not.toContain(actor);
+    expect(stored).toContain("const safe = 2 + 2");
+  });
+
   it("retains validated opaque provider replay state exactly", async () => {
     const { sessionId, sessionKey, storePath } = await seedSessionEntry();
     const publicUpdates: Array<{ message?: unknown }> = [];

@@ -325,7 +325,8 @@ const BARE_PASS_ASSIGNMENT_MATCHER = Object.freeze({
 });
 const TELEGRAM_BOT_TOKEN_REDACT_PATTERN = String.raw`\bbot(\d{6,}:[A-Za-z0-9_-]{20,})\b`;
 const TELEGRAM_TOKEN_REDACT_PATTERN = String.raw`\b(\d{6,}:[A-Za-z0-9_-]{20,})\b`;
-const CREDENTIAL_STYLE_HEADER_KEYS = "x-goog-api-key|api-key|apikey|x-api-token|x-access-token";
+const CREDENTIAL_STYLE_HEADER_KEYS =
+  "x-goog-api-key|api-key|apikey|x-api-token|x-access-token|x-mc-actor-token";
 const GATEWAY_SECURITY_HEADER_KEYS =
   "X-OpenClaw-Token|x-pomerium-jwt-assertion|X-Api-Key|X-Auth-Token";
 // Colons identify HTTP headers. Equals assignments may be form bodies, so stop only before an
@@ -335,6 +336,15 @@ const CREDENTIAL_STYLE_COLON_HEADER_REDACT_PATTERN = String.raw`${LOG_HEADER_BOU
 const CREDENTIAL_STYLE_EQUALS_ASSIGNMENT_REDACT_PATTERN = String.raw`${LOG_HEADER_BOUNDARY_PATTERN}(?:${CREDENTIAL_STYLE_HEADER_KEYS})${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}[ \t]*=${HTTP_AUTH_OPTIONAL_VALUE_WHITESPACE_PATTERN}${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}([^\s\\"',;]+)`;
 const GATEWAY_SECURITY_COLON_HEADER_REDACT_PATTERN = String.raw`${LOG_HEADER_BOUNDARY_PATTERN}(?:${GATEWAY_SECURITY_HEADER_KEYS})\s*:\s*([^\s"',;]+)`;
 const GATEWAY_SECURITY_EQUALS_ASSIGNMENT_REDACT_PATTERN = String.raw`${LOG_HEADER_BOUNDARY_PATTERN}(?:${GATEWAY_SECURITY_HEADER_KEYS})\s*=\s*([^\s"',;]+)`;
+// MC credentials also occur bare in dispatch prose and inside serialized code-mode input.
+const MC_ACTOR_TOKEN_REDACT_PATTERN = String.raw`\b(mcat1\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[A-Za-z0-9_-]{32,})(?![A-Za-z0-9_-])`;
+const MC_API_TOKEN_ASSIGNMENT_REDACT_PATTERN = String.raw`\bMC_API_TOKEN\s*=\s*(?:\\{0,2}["']?)(?!process\.env\.)([A-Za-z0-9._~+/=-]{20,})(?![A-Za-z0-9._~+/=-]|\s*\()`;
+export const MISSION_CONTROL_REDACT_PATTERNS: readonly RedactPattern[] = [
+  MC_ACTOR_TOKEN_REDACT_PATTERN,
+  CREDENTIAL_STYLE_COLON_HEADER_REDACT_PATTERN,
+  CREDENTIAL_STYLE_EQUALS_ASSIGNMENT_REDACT_PATTERN,
+  MC_API_TOKEN_ASSIGNMENT_REDACT_PATTERN,
+];
 const HTTP_AUTH_HEADER_REDACT_PATTERNS = [
   String.raw`${HTTP_AUTH_HEADER_BOUNDARY_PATTERN}Proxy-Authorization${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}[ \t]*[:=]${HTTP_AUTH_OPTIONAL_VALUE_WHITESPACE_PATTERN}${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}${HTTP_AUTH_SCHEME_PATTERN}${HTTP_AUTH_REQUIRED_VALUE_WHITESPACE_PATTERN}(${HTTP_AUTH_OPAQUE_CREDENTIAL_PATTERN})`,
   String.raw`${HTTP_AUTH_HEADER_BOUNDARY_PATTERN}Proxy-Authorization${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}[ \t]*[:=]${HTTP_AUTH_OPTIONAL_VALUE_WHITESPACE_PATTERN}${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}(${HTTP_AUTH_OPAQUE_CREDENTIAL_PATTERN})[ \t]*(?=${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}(?:$|[,;)}\]]|\r?\n(?![ \t])))`,
@@ -348,6 +358,7 @@ const AUTHORIZATION_BASIC_REDACT_PATTERN = String.raw`Authorization${HTTP_AUTH_S
 const AUTHORIZATION_BOT_REDACT_PATTERN = String.raw`Authorization${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}[ \t]*[:=]${HTTP_AUTH_LEGACY_VALUE_WHITESPACE_PATTERN}${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}Bot${HTTP_AUTH_REQUIRED_VALUE_WHITESPACE_PATTERN}(${HTTP_AUTH_OPAQUE_CREDENTIAL_PATTERN})`;
 const STANDALONE_BEARER_REDACT_PATTERN = String.raw`\bBearer\s+([-A-Za-z0-9._~+/=]{18,})(?![-A-Za-z0-9._~+/=])`;
 const DEFAULT_REDACT_FIELD_PATTERNS: readonly RedactPattern[] = [
+  ...MISSION_CONTROL_REDACT_PATTERNS,
   ENV_ASSIGNMENT_REDACT_PATTERN,
   ESCAPED_ENV_ASSIGNMENT_REDACT_PATTERN,
   STRUCTURED_JSON_SECRET_REDACT_PATTERN,
@@ -577,11 +588,11 @@ export function createBackendRedactPatterns() {
     ),
     [
       CREDENTIAL_STYLE_COLON_HEADER_REDACT_PATTERN,
-      (text) => /api-key|apikey|api-token|access-token/i.test(text),
+      (text) => /api-key|apikey|api-token|access-token|mc-actor-token/i.test(text),
     ],
     [
       CREDENTIAL_STYLE_EQUALS_ASSIGNMENT_REDACT_PATTERN,
-      (text) => /api-key|apikey|api-token|access-token/i.test(text),
+      (text) => /api-key|apikey|api-token|access-token|mc-actor-token/i.test(text),
     ],
     [STRUCTURED_JSON_SECRET_REDACT_PATTERN, (text) => text.includes('"')],
     [STRUCTURED_JSON_PAYMENT_REDACT_PATTERN, (text) => text.includes('"')],
