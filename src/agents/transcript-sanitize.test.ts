@@ -1,3 +1,4 @@
+import { parse } from "acorn";
 import { expect, it } from "vitest";
 import { MISSION_CONTROL_REDACT_PATTERNS } from "../logging/redact-patterns.js";
 import { redactSensitiveText } from "../logging/redact.js";
@@ -72,7 +73,7 @@ it("masks MC credentials in shell, code-mode, dispatch, and nested escaped input
   const redactedCode = (message as { content: Array<{ arguments?: { input?: string } }> })
     .content[1]?.arguments?.input;
   expect(redactedCode).toBeDefined();
-  expect(() => new Function(redactedCode!)).not.toThrow();
+  expect(() => parse(redactedCode!, { ecmaVersion: "latest" })).not.toThrow();
   expect(sanitize({ role: "assistant", content: [text("const safe = 2 + 2")] })).toHaveProperty(
     "content.0.text",
     "const safe = 2 + 2",
@@ -87,7 +88,7 @@ it("masks MC credentials in shell, code-mode, dispatch, and nested escaped input
 it("proves the code-mode fixture leaks when the actor format rule is removed", () => {
   const input = `const actor = "${syntheticActorToken}";`;
   const withoutActorPattern = MISSION_CONTROL_REDACT_PATTERNS.filter(
-    (pattern) => !String(pattern).includes("mcat1"),
+    (pattern) => typeof pattern !== "string" || !pattern.includes("mcat1"),
   );
   expect(redactSensitiveText(input, { mode: "tools", patterns: withoutActorPattern })).toContain(
     syntheticActorToken,
