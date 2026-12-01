@@ -1178,6 +1178,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           DISPATCH_ID: ${{ inputs.dispatch_id }}
           TARGET_CONTEXT_REF: ${{ inputs.target_context_ref }}
+          TARGET_REF: ${{ inputs.target_ref }}
           WORKFLOW_REVISION: *workflow_sha
           EVENT_BASE_SHA: ${{ github.event_name == 'push' && github.event.before || github.event.pull_request.base.sha || '' }}
           GH_TOKEN: ${{ github.event_name == 'workflow_dispatch' && !inputs.release_gate && github.token || '' }}
@@ -1224,6 +1225,25 @@ jobs:
                   "repos/${GITHUB_REPOSITORY}/compare/${default_sha}...${head_sha}" \
                   --jq '.merge_base_commit.sha'
               )"
+            fi
+            # Fork port dispatches compare changes since their recorded release
+            # branch point. An absent or non-ancestor base is an error, not a
+            # silent fallback to stable or an arbitrary newer commit.
+            if [[ "$GITHUB_REPOSITORY" == "cgluttrell/Aaron" && "${GITHUB_REF:-}" == refs/heads/port/* && -z "${TARGET_REF:-}" && ! ( "${DISPATCH_ID:-}" == full-release-validation-* && -n "${TARGET_CONTEXT_REF:-}" ) ]]; then
+              port_branch="${GITHUB_REF#refs/heads/}"
+              port_base="$(awk -v branch="$port_branch" '$1 == branch { print $2 }' .github/ci-port-dispatch-bases.txt)"
+              if [[ ! "$port_base" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "Missing or invalid recorded CI base for ${port_branch}." >&2
+                exit 1
+              fi
+              port_merge_base="$(gh api --method GET \
+                "repos/${GITHUB_REPOSITORY}/compare/${port_base}...${head_sha}" \
+                --jq '.merge_base_commit.sha')"
+              if [[ "$port_merge_base" != "$port_base" ]]; then
+                echo "Recorded CI base for ${port_branch} is not an ancestor of ${head_sha}." >&2
+                exit 1
+              fi
+              base_sha="$port_base"
             fi
           fi
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$RELEASE_GATE" = "true" ]; then
