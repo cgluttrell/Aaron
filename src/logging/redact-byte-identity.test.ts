@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { MISSION_CONTROL_REDACT_PATTERNS } from "./mission-control-transcript-redact-patterns.js";
-import { DEFAULT_REDACT_PATTERNS } from "./redact-patterns-server.js";
+import { DEFAULT_SERVER_REDACT_PATTERNS as DEFAULT_REDACT_PATTERNS } from "./redact-patterns-server.js";
 import {
   redactLogRecordForTransport,
   redactSensitiveFieldValue,
