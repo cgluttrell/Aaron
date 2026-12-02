@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { compileConfigRegex } from "../security/config-regex.js";
+import { MISSION_CONTROL_TRANSCRIPT_REDACT_PATTERNS } from "./mission-control-transcript-redact-patterns.js";
 import { parseRedactPatternSource } from "./redact-pattern-runtime.js";
 import { AWS_SECRET_ACCESS_KEY_MATCHER, DEFAULT_REDACT_PATTERNS } from "./redact-patterns.js";
 import { redactSensitiveFieldValue, redactSensitiveText, resolveRedactOptions } from "./redact.js";
 
 describe("default pattern table", () => {
-  it("masks synthetic MC actor headers and MC_API_TOKEN assignments in plain and escaped forms", () => {
+  it("masks synthetic MC actor headers and MC_API_TOKEN assignments with transcript patterns", () => {
     const actor = `mcat1.00000000-0000-4000-8000-000000000000.${"X".repeat(43)}`;
     const api = "synthetic-only-api-token-1234567890";
     const opaqueHeader = "synthetic-opaque-header-value-1234567890";
@@ -20,16 +21,26 @@ describe("default pattern table", () => {
       `const token = "${actor}";`,
       `const token = "${dashEndingActor}";`,
     ]) {
-      expect(redactSensitiveText(input, { mode: "tools" }), input).not.toContain(actor);
-      expect(redactSensitiveText(input, { mode: "tools" }), input).not.toContain(api);
-      expect(redactSensitiveText(input, { mode: "tools" }), input).not.toContain(dashEndingActor);
+      const redacted = redactSensitiveText(input, {
+        mode: "tools",
+        patterns: MISSION_CONTROL_TRANSCRIPT_REDACT_PATTERNS,
+      });
+      expect(redacted, input).not.toContain(actor);
+      expect(redacted, input).not.toContain(api);
+      expect(redacted, input).not.toContain(dashEndingActor);
     }
     for (const input of [
       `X-MC-Actor-Token: ${opaqueHeader}`,
       `{"x-mc-actor-token":"${opaqueHeader}"}`,
       String.raw`{\"x-mc-actor-token\":\"${opaqueHeader}\"}`,
     ]) {
-      expect(redactSensitiveText(input, { mode: "tools" }), input).not.toContain(opaqueHeader);
+      expect(
+        redactSensitiveText(input, {
+          mode: "tools",
+          patterns: MISSION_CONTROL_TRANSCRIPT_REDACT_PATTERNS,
+        }),
+        input,
+      ).not.toContain(opaqueHeader);
     }
   });
   it.each(["--token", "--password", "--api-key", "--security-code"])(
