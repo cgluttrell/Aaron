@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
+import { MISSION_CONTROL_REDACT_PATTERNS } from "./mission-control-transcript-redact-patterns.js";
+import { DEFAULT_REDACT_PATTERNS } from "./redact-patterns-server.js";
 import {
   redactLogRecordForTransport,
   redactSensitiveFieldValue,
@@ -68,4 +70,27 @@ it("preserves baseline bytes across secret families, near misses, and ordered co
     ];
     expect(createHash("sha256").update(JSON.stringify(outputs)).digest("hex"), name).toBe(sha256);
   }
+});
+
+it("appends MC gateway-log masking without changing existing credential-header bytes", () => {
+  const actor = `mcat4.00000000-0000-4000-8000-000000000000.${"X".repeat(43)}`;
+  const logFixtures: [input: string, masked: string][] = [
+    [`actor ${actor}`, "actor mcat4.…XXXX"], // T5774: bare actor-token log fixture.
+    [`x-mc-actor-token: ${actor}`, "x-mc-actor-token: ***"], // T5774: named header log fixture.
+    ["x-mc-actor-token: synthetic-opaque-header-value-1234567890", "x-mc-actor-token: ***"], // T5774: opaque header log fixture.
+    ["x-mc-actor-token=synthetic-opaque-header-value-1234567890", "x-mc-actor-token=***"], // T5774: equals-form header log fixture.
+    ["api-key: plainopaquevalue12345", "api-key: ***"], // T5774: preserve existing header masking.
+    ["apikey: plainopaquevalue12345", "apikey: ***"], // T5774: preserve existing header masking.
+    ["x-api-token: plainopaquevalue12345", "x-api-token: ***"], // T5774: preserve existing header masking.
+    ["x-access-token: plainopaquevalue12345", "x-access-token: ***"], // T5774: preserve existing header masking.
+  ];
+  for (const [input, masked] of logFixtures) {
+    expect(redactLogRecordForTransport({ message: input, level: "info" })).toEqual({
+      message: masked,
+      level: "info",
+    });
+  }
+  expect(DEFAULT_REDACT_PATTERNS.slice(-MISSION_CONTROL_REDACT_PATTERNS.length)).toEqual(
+    MISSION_CONTROL_REDACT_PATTERNS,
+  );
 });

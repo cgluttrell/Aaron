@@ -7,8 +7,8 @@ import {
 } from "../../packages/acp-core/src/structured-auth-redaction.js";
 import type { RedactPattern } from "./redact-pattern-runtime.js";
 
-// These rules apply only to stored transcripts. The shared logging table and its browser
-// consumers must keep their existing ordering and masking behavior.
+// T5774: the actor rules also run at the end of the shared gateway-log table;
+// API-token assignment and Bearer rules remain transcript-only.
 const LOG_HEADER_BOUNDARY_PATTERN = String.raw`(^|[^A-Za-z0-9_?&-]|\\{1,64}[rn])`;
 const MC_ACTOR_COLON_HEADER_REDACT_PATTERN = String.raw`${LOG_HEADER_BOUNDARY_PATTERN}x-mc-actor-token${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}[ \t]*:${HTTP_AUTH_OPTIONAL_VALUE_WHITESPACE_PATTERN}${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}(?!process\.env\.|[A-Za-z_$][\w$]{0,19}(?=[\s,;}]))([^\s\\"',;]+)`;
 const MC_ACTOR_EQUALS_ASSIGNMENT_REDACT_PATTERN = String.raw`${LOG_HEADER_BOUNDARY_PATTERN}x-mc-actor-token${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}[ \t]*=${HTTP_AUTH_OPTIONAL_VALUE_WHITESPACE_PATTERN}${HTTP_AUTH_SERIALIZED_QUOTE_PATTERN}([^\s\\"',;]+)`;
