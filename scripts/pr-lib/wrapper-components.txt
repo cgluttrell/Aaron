@@ -1426,6 +1426,7 @@ src/logging/log-file-shared.ts
 src/logging/logger-file-message.ts
 src/logging/logger-file-transport.ts
 src/logging/logger.ts
+src/logging/mission-control-transcript-redact-patterns.ts
 src/logging/redact-bounded.ts
 src/logging/redact-edit-composition.ts
 src/logging/redact-json-tokens.ts
@@ -1433,6 +1434,7 @@ src/logging/redact-json.ts
 src/logging/redact-linear-matchers.ts
 src/logging/redact-mask.ts
 src/logging/redact-pattern-runtime.ts
+src/logging/redact-patterns-base.ts
 src/logging/redact-patterns.ts
 src/logging/redact-pem.ts
 src/logging/redact-performance.ts

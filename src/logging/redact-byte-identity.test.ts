@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { MISSION_CONTROL_REDACT_PATTERNS } from "./mission-control-transcript-redact-patterns.js";
-import { DEFAULT_SERVER_REDACT_PATTERNS as DEFAULT_REDACT_PATTERNS } from "./redact-patterns-server.js";
+import { BASE_REDACT_PATTERNS, DEFAULT_REDACT_PATTERNS } from "./redact-patterns.js";
 import {
   redactLogRecordForTransport,
   redactSensitiveFieldValue,
@@ -93,4 +93,7 @@ it("appends MC gateway-log masking without changing existing credential-header b
   expect(DEFAULT_REDACT_PATTERNS.slice(-MISSION_CONTROL_REDACT_PATTERNS.length)).toEqual(
     MISSION_CONTROL_REDACT_PATTERNS,
   );
+  expect(DEFAULT_REDACT_PATTERNS.slice(0, BASE_REDACT_PATTERNS.length)).toEqual(
+    BASE_REDACT_PATTERNS,
+  ); // T5774: every original shared rule retains its position.
 });

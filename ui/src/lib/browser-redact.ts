@@ -6,10 +6,10 @@ import {
   replaceRedactPattern,
   type RedactMatch,
 } from "../../../src/logging/redact-pattern-runtime.js";
-import { DEFAULT_REDACT_PATTERNS } from "../../../src/logging/redact-patterns.js";
+import { BASE_REDACT_PATTERNS } from "../../../src/logging/redact-patterns-base.js";
 
 const URL_QUERY_PAIR_RE = /([?&])([^=&#\s]+)=([^&#\s"'<>]+)/gu;
-const SECRET_DETAIL_PATTERNS = DEFAULT_REDACT_PATTERNS.map((source) =>
+const SECRET_DETAIL_PATTERNS = BASE_REDACT_PATTERNS.map((source) =>
   typeof source === "string" ? new RegExp(...parseRedactPatternSource(source)) : source,
 );
 const SENSITIVE_TEXT_PATTERNS: Array<[RegExp, string]> = [
