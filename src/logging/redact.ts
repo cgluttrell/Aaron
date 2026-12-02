@@ -40,11 +40,11 @@ import {
   type RedactPattern,
   type ResolvedRedactPattern,
 } from "./redact-pattern-runtime.js";
+import { DEFAULT_REDACT_PATTERNS } from "./redact-patterns-server.js";
 import {
   AWS_SECRET_ACCESS_KEY_FIELD_KEYS,
   AWS_SECRET_ACCESS_KEY_MATCHER,
   createBackendRedactPatterns,
-  DEFAULT_REDACT_PATTERNS,
   FORM_BODY_KEY_INVISIBLE_CHARS,
   IDENTIFIER_SAFE_TOKEN_BOUNDARY,
   PAYMENT_CREDENTIAL_ENV_KEYS,

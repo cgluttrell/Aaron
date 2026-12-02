@@ -1,0 +1,2 @@
+# T5782: synthetic gateway-log byte fixtures and existing-header preservation proof.
+26
