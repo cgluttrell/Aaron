@@ -246,7 +246,7 @@
   "src/infra/update-run-legacy-expiry.ts",
   "src/infra/update-run-record.ts",
   "src/logging/redact-pattern-runtime.ts",
-  "src/logging/redact-patterns.ts",
+  "src/logging/redact-patterns-base.ts",
   "src/logging/redact-pem.ts",
   "src/media/media-facts.ts",
   "src/plugin-sdk/message-tool-delivery-hints.ts",

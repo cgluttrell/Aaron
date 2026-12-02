@@ -299,6 +299,8 @@ async function fixture({
     "../../security/safe-regex",
     "../../infra/map-size",
     "../../../packages/acp-core/src/structured-auth-redaction",
+    "../../logging/redact-patterns-base",
+    "../../logging/mission-control-transcript-redact-patterns",
     "../../logging/redact-patterns",
     "../../logging/redact-pattern-runtime",
     "../../infra/update-run-step",
