@@ -2,8 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { compileConfigRegex } from "../security/config-regex.js";
 import { MISSION_CONTROL_TRANSCRIPT_REDACT_PATTERNS } from "./mission-control-transcript-redact-patterns.js";
 import { parseRedactPatternSource } from "./redact-pattern-runtime.js";
-import { DEFAULT_SERVER_REDACT_PATTERNS as DEFAULT_REDACT_PATTERNS } from "./redact-patterns-server.js";
-import { AWS_SECRET_ACCESS_KEY_MATCHER } from "./redact-patterns.js";
+import { AWS_SECRET_ACCESS_KEY_MATCHER, DEFAULT_REDACT_PATTERNS } from "./redact-patterns.js";
 import { redactSensitiveFieldValue, redactSensitiveText, resolveRedactOptions } from "./redact.js";
 
 describe("default pattern table", () => {
