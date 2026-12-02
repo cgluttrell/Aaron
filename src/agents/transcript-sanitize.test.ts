@@ -1,6 +1,6 @@
 import { parse } from "acorn";
 import { expect, it } from "vitest";
-import { MISSION_CONTROL_REDACT_PATTERNS } from "../logging/redact-patterns.js";
+import { MISSION_CONTROL_REDACT_PATTERNS } from "../logging/mission-control-transcript-redact-patterns.js";
 import { redactSensitiveText } from "../logging/redact.js";
 import { castAgentMessage } from "./test-helpers/agent-message-fixtures.js";
 import { sanitizeTranscriptMessage } from "./transcript-sanitize.js";

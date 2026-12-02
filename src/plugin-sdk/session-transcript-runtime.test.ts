@@ -411,12 +411,13 @@ describe("native transcript catalog SDK", () => {
         { role: "user", content: "A useful session title" },
         {
           role: "assistant",
-          content: `Authorization: Bearer synthetic-secret-token\n${"x".repeat(9000)}`,
+          content: `Transcript body\n${"x".repeat(9000)}`,
         },
       ]);
       const page = await read(1);
       expect(page.items[0]).toMatchObject({ type: "agentMessage", truncated: true });
-      expect(page.items[0]?.text).toMatch(/^Authorization: Bearer synthetic-secret-token\n/);
+      // T5774: use non-credential text; this test covers clipping and titles, not redaction.
+      expect(page.items[0]?.text).toMatch(/^Transcript body\n/);
       expect(page.items[0]?.text?.length).toBeLessThanOrEqual(6000);
       const entry = loadSessionEntryReadOnly(scope);
       if (!entry) {

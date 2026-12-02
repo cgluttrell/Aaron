@@ -7,7 +7,7 @@ import {
   sanitizeInlineImageDataUrlForStorage,
 } from "@openclaw/media-core/inline-image-data-url";
 import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
-import { MISSION_CONTROL_TRANSCRIPT_REDACT_PATTERNS } from "../logging/redact-patterns.js";
+import { MISSION_CONTROL_TRANSCRIPT_REDACT_PATTERNS } from "../logging/mission-control-transcript-redact-patterns.js";
 import { redactSensitiveText } from "../logging/redact.js";
 import type { AgentMessage } from "./runtime/index.js";
 
