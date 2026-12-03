@@ -227,7 +227,12 @@ export function createExecTool(defaults?: ExecToolDefaults) {
       let params = requestPreparation.normalizeParams(args);
       // A required command remains an owned tool call until its terminal result is collected.
       // Explicit detached services retain their existing independent process lifetime.
-      const allowBackground = backgroundAvailable && params.awaitResults !== true;
+      // Ordinary cron commands must finish within their turn; explicit detached services
+      // retain their independent lifetime, and user turns may still yield.
+      const awaitResults =
+        params.awaitResults === true ||
+        (defaults?.trigger === "cron" && params.background !== true);
+      const allowBackground = backgroundAvailable && !awaitResults;
       const resolveExecEnvPrepared = requestPreparation.isResolveExecEnvPrepared(
         args as ExecToolArgs,
       );
