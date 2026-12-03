@@ -216,6 +216,47 @@ it("releases foreground liveness when exec backgrounds without removing its proc
   expect(child.kill).toHaveBeenCalledOnce();
 });
 
+it("T5508: ordinary cron exec stays owned until its terminal result", async () => {
+  const tool = execTool({ allowBackground: true, trigger: "cron", scopeKey: "t5508-cron" });
+  const settled = vi.fn();
+  const execution = tool.execute("t5508-cron", {
+    command: "sleep 15",
+    yieldMs: 10_000,
+    timeoutSeconds: 30,
+  });
+  void execution.then(settled);
+  await child.ready();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(settled).not.toHaveBeenCalled();
+  child.completed.resolve({ code: 0, signal: null });
+  expect((await execution).details).toMatchObject({ status: "completed", exitCode: 0 });
+});
+
+it("T5508: user exec can still yield at ten seconds", async () => {
+  const tool = execTool({ allowBackground: true, trigger: "user", scopeKey: "t5508-user" });
+  const execution = tool.execute("t5508-user", {
+    command: "sleep 15",
+    yieldMs: 10_000,
+    timeoutSeconds: 30,
+  });
+  await child.ready();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect((await execution).details).toMatchObject({ status: "running" });
+  child.completed.resolve({ code: 0, signal: null });
+  await waitForExecScope("t5508-user");
+});
+
+it("T5508: explicit cron background service stays independent", async () => {
+  const tool = execTool({ allowBackground: true, trigger: "cron", scopeKey: "t5508-service" });
+  const result = await tool.execute("t5508-service", {
+    command: "service start",
+    background: true,
+  });
+  expect(result.details).toMatchObject({ status: "running" });
+  child.completed.resolve({ code: 0, signal: null });
+  await waitForExecScope("t5508-service");
+});
+
 it.each([
   ["background timeout=0", { background: true, timeoutSeconds: 0 }, false, undefined],
   ["yield uses default timeout", { yieldMs: 10 }, true, 1_000],
