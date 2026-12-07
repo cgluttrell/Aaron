@@ -15,6 +15,22 @@ const DEFAULT_JOB_TIMEOUT_MS = 10 * 60_000; // 10 minutes
  */
 const AGENT_TURN_SAFETY_TIMEOUT_MS = 60 * 60_000; // 60 minutes
 
+/** The queued/retrying heartbeat wake must not own a cron slot indefinitely. */
+// Keep the existing 15-minute heartbeat attempt deadline available even for
+// frequent schedules; the independent queue/retry ceiling remains finite.
+const MIN_HEARTBEAT_WAIT_TIMEOUT_MS = 30 * 60_000;
+const NON_INTERVAL_HEARTBEAT_WAIT_TIMEOUT_MS = 30 * 60_000;
+const MAX_TIMER_TIMEOUT_MS = 2_147_483_647;
+
+/** Total cron-to-heartbeat wait, independent of per-attempt watchdog resets. */
+export function resolveCronHeartbeatWaitTimeoutMs(job: CronJob): number {
+  const timeoutMs =
+    job.schedule.kind === "every"
+      ? Math.max(MIN_HEARTBEAT_WAIT_TIMEOUT_MS, job.schedule.everyMs * 2)
+      : NON_INTERVAL_HEARTBEAT_WAIT_TIMEOUT_MS;
+  return Math.min(timeoutMs, MAX_TIMER_TIMEOUT_MS);
+}
+
 /** Resolves the wall-clock timeout for a cron job, including explicit detached-run overrides. */
 export function resolveCronJobTimeoutMs(job: CronJob): number | undefined {
   const configuredTimeoutMs =

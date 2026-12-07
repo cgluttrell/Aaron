@@ -7,6 +7,7 @@ import {
 import { createDeferred } from "../../../test/helpers/promise.js";
 import { enqueueCommandInLane } from "../../process/command-queue.js";
 import { CommandLane } from "../../process/lanes.js";
+import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
 import {
   clearCronJobActive,
   markCronJobActive,
@@ -14,6 +15,7 @@ import {
 } from "../active-jobs.js";
 import { readCronRunRecordsForTests } from "../run-history.test-support.js";
 import { saveCronStore } from "../store.js";
+import { cronStoreKey } from "../store/key.js";
 import { inspectActiveCronRunReceipt } from "../store/run-receipt-store.test-support.js";
 import type { CronJob } from "../types.js";
 import { getSuspensionVisibleCronTaskRunCount } from "./active-run-cancellation.js";
@@ -284,6 +286,71 @@ describe("cron execution watchdogs", () => {
       expect(requireJob(state, job.id).state.lastError).toContain("job execution timed out");
     },
   );
+
+  it("caps a queued heartbeat wait and admits the next every-scheduled run", async () => {
+    const job = dueJob("queued-heartbeat-wall-clock-cap", {
+      sessionTarget: "main",
+      wakeMode: "now",
+      payload: { kind: "heartbeat" },
+      schedule: { kind: "every", everyMs: 30 * 60_000, anchorMs: SCHEDULED_AT - 30 * 60_000 },
+    });
+    const queued = createDeferred<AbortSignal>();
+    const release = createDeferred();
+    const requestHeartbeatAndWait = vi.fn<NonNullable<CronServiceDeps["requestHeartbeatAndWait"]>>(
+      async (_wake, { abortSignal, onQueued }) => {
+        if (requestHeartbeatAndWait.mock.calls.length > 1) {
+          return { status: "ran", durationMs: 1 };
+        }
+        onQueued?.();
+        if (!abortSignal) {
+          throw new Error("expected waiter abort signal");
+        }
+        queued.resolve(abortSignal);
+        await Promise.race([
+          release.promise,
+          new Promise<void>((resolve) =>
+            abortSignal.addEventListener("abort", resolve, { once: true }),
+          ),
+        ]);
+        return { status: "failed", reason: "heartbeat wake cancelled" };
+      },
+    );
+    const { state, advance } = await fixture(job, {
+      nowMs: Date.now,
+      requestHeartbeatAndWait,
+      resolveHeartbeatTimeoutMs: () => 15 * 60_000,
+    });
+    const first = onTimer(state);
+    try {
+      const signal = await queued.promise;
+      expect(requireJob(state, job.id).state.runningAtMs).toBeDefined();
+      await advance(60 * 60_000 + 1);
+      expect(signal.aborted).toBe(true);
+      await first;
+      expect(requireJob(state, job.id).state.runningAtMs).toBeUndefined();
+      expect(requireJob(state, job.id).state.runningReceiptId).toBeUndefined();
+      expect(requireJob(state, job.id).state.lastStatus).toBe("skipped");
+      expect(requireJob(state, job.id).state.lastError).toContain("heartbeat wait timed out");
+      expect(requireJob(state, job.id).state.nextRunAtMs).toBeGreaterThan(Date.now());
+      const receipt = openOpenClawStateDatabase()
+        .db.prepare(
+          "SELECT status, finished_at_ms FROM cron_run_receipts WHERE store_key = ? AND job_id = ? ORDER BY started_at_ms DESC LIMIT 1",
+        )
+        .get(cronStoreKey(state.deps.storePath), job.id) as
+        | { status: string; finished_at_ms: number | null }
+        | undefined;
+      expect(receipt?.status).toBe("skipped");
+      expect(receipt?.finished_at_ms).toBeTypeOf("number");
+      await advance(30 * 60_000);
+      await onTimer(state);
+      expect(requestHeartbeatAndWait).toHaveBeenCalledTimes(2);
+      expect(requireJob(state, job.id).state.lastStatus).toBe("ok");
+    } finally {
+      release.resolve();
+      await drain(first);
+      stop(state);
+    }
+  });
 
   it("does not spend setup or execution timeout while waiting for cron-nested admission (#41783)", async () => {
     const job = dueJob("isolated-setup-timeout-lane-wait", {

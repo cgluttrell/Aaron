@@ -25,6 +25,7 @@ import type {
 import { abortErrorMessage, timeoutErrorMessage } from "./execution-errors.js";
 import { CRON_PRESSURE_DEFER_ERROR } from "./pressure-deferral-retry.js";
 import type { CronRunDeliveryResult, CronServiceState } from "./state.js";
+import { resolveCronHeartbeatWaitTimeoutMs } from "./timeout-policy.js";
 import {
   type CronJobExecutionResult,
   type CronTriggerEvalOutcome,
@@ -191,12 +192,39 @@ export async function executeJobCore(
       options?.owningCronLaneTaskMarker,
     );
     let heartbeatResult: HeartbeatRunResult;
+    const waiterAbort = new AbortController();
+    const waiterSignal = abortSignal
+      ? AbortSignal.any([abortSignal, waiterAbort.signal])
+      : waiterAbort.signal;
+    const waitTimeoutMs = resolveCronHeartbeatWaitTimeoutMs(effectiveJob);
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timed_out">((resolve) => {
+      if (Number.isFinite(waitTimeoutMs)) {
+        timeoutHandle = setTimeout(() => {
+          // Detach only this cron waiter. The wake bus retains independently
+          // owned/coalesced work and still applies its normal busy guards.
+          waiterAbort.abort("cron heartbeat wait timed out");
+          resolve("timed_out");
+        }, waitTimeoutMs);
+      }
+    });
     try {
-      heartbeatResult = await (state.deps.requestHeartbeatAndWait?.(heartbeatWake, {
-        ...(abortSignal ? { abortSignal } : {}),
-        ...heartbeatWaitLifecycle,
-      }) ?? { status: "failed", reason: "heartbeat wake settlement unavailable" });
+      const waitResult = await Promise.race([
+        state.deps.requestHeartbeatAndWait?.(heartbeatWake, {
+          abortSignal: waiterSignal,
+          ...heartbeatWaitLifecycle,
+        }) ?? { status: "failed" as const, reason: "heartbeat wake settlement unavailable" },
+        timeout,
+      ]);
+      if (waitResult === "timed_out" || waiterAbort.signal.aborted) {
+        return {
+          status: "skipped",
+          error: `heartbeat wait timed out after ${waitTimeoutMs}ms`,
+        };
+      }
+      heartbeatResult = waitResult;
     } finally {
+      clearTimeout(timeoutHandle);
       releaseHeartbeatWait();
     }
     if (abortSignal?.aborted) {
