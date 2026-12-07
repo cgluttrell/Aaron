@@ -308,9 +308,15 @@ describe("cron execution watchdogs", () => {
         queued.resolve(abortSignal);
         await Promise.race([
           release.promise,
-          new Promise<void>((resolve) =>
-            abortSignal.addEventListener("abort", resolve, { once: true }),
-          ),
+          new Promise<void>((resolve) => {
+            abortSignal.addEventListener(
+              "abort",
+              () => {
+                resolve();
+              },
+              { once: true },
+            );
+          }),
         ]);
         return { status: "failed", reason: "heartbeat wake cancelled" };
       },
