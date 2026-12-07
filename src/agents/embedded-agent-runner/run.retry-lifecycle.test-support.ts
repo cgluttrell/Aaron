@@ -210,7 +210,7 @@ describe("direct embedded retry lifecycle", () => {
       const assistant = makeAssistantMessageFixture({
         stopReason: "error",
         content: [],
-        errorMessage: "429 rate limit exceeded; Retry-After: 3600",
+        errorMessage: "429 rate limit exceeded; Retry-After: 120",
       });
       mockedRunEmbeddedAttempt.mockResolvedValue(
         session.makeAttemptResult({
@@ -228,7 +228,7 @@ describe("direct embedded retry lifecycle", () => {
       });
       const outcome = pending.catch((error: unknown) => error);
       await Promise.race([sleepStarted.promise, pending]);
-      expect(mockedSleep).toHaveBeenCalledWith(3_600_000, expect.any(AbortSignal));
+      expect(mockedSleep).toHaveBeenCalledWith(120_000, expect.any(AbortSignal));
       expect(waitSettled).toBe(false);
       await vi.advanceTimersByTimeAsync(60_001);
       expect(await outcome).toMatchObject({ name: "CommandLaneTaskTimeoutError" });
