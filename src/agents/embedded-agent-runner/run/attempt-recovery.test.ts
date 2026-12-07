@@ -471,7 +471,7 @@ describe("recoverEmbeddedRunAttempt", () => {
   );
 
   it.each([
-    { errorMessage: "429 rate_limit_exceeded; Retry-After: 3600", delayMs: 3_600_000 },
+    { errorMessage: "429 rate_limit_exceeded; Retry-After: 300", delayMs: 300_000 },
     {
       errorMessage: "429 requests per minute exceeded. Please try again in 11.054s.",
       delayMs: 11_054,
@@ -539,16 +539,20 @@ describe("recoverEmbeddedRunAttempt", () => {
     },
   );
 
-  it.each([65 * 60_000])("honors a Retry-After HTTP date %i ms ahead", async (delayMs) => {
+  it.each([65 * 60_000])("surfaces a Retry-After HTTP date %i ms ahead", async (delayMs) => {
     const nowMs = Date.parse("2026-06-11T00:00:00.000Z");
     const clock = vi.spyOn(Date, "now").mockReturnValue(nowMs);
     try {
       vi.mocked(sleepWithAbort).mockClear();
-      const { recovery } = await recoverAfterTransportDrop({
-        errorMessage: `429 rate_limit_exceeded; Retry-After: ${new Date(nowMs + delayMs).toUTCString()}`,
+      await expect(
+        recoverAfterTransportDrop({
+          errorMessage: `429 rate_limit_exceeded; Retry-After: ${new Date(nowMs + delayMs).toUTCString()}`,
+        }),
+      ).rejects.toMatchObject({
+        reason: "rate_limit",
+        message: "Rate limited by openai; retry after 3900 seconds.",
       });
-      expect(recovery.action).toBe("retry");
-      expect(sleepWithAbort).toHaveBeenCalledExactlyOnceWith(delayMs, undefined);
+      expect(sleepWithAbort).not.toHaveBeenCalled();
     } finally {
       clock.mockRestore();
     }
@@ -568,23 +572,23 @@ describe("recoverEmbeddedRunAttempt", () => {
     },
     {
       // Live shape: exec/write already ran, so rotation and fallback are both
-      // refused downstream. Declining the wait would end the turn; keep waiting.
-      label: "keeps waiting past the cap when tool activity made the attempt replay-unsafe",
+      // refused downstream. End the turn instead of holding the lane.
+      label: "surfaces the cap when tool activity made the attempt replay-unsafe",
       errorMessage: "429 rate_limit_exceeded; Retry-After: 9897",
       fallbackConfigured: true,
       replaySafe: false,
       providerRetryMaxDelayMs: 30_000,
-      expectedAction: "retry",
-      expectedSleepMs: 9_897_000,
+      expectedAction: "error",
+      expectedSleepMs: undefined,
     },
     {
-      label: "still sleeps the same floor with no fallback",
+      label: "surfaces the same floor with no fallback",
       errorMessage: "429 rate_limit_exceeded; Retry-After: 9897",
       fallbackConfigured: false,
       replaySafe: true,
       providerRetryMaxDelayMs: 30_000,
-      expectedAction: "retry",
-      expectedSleepMs: 9_897_000,
+      expectedAction: "error",
+      expectedSleepMs: undefined,
     },
     {
       label: "keeps a floor inside the cap on the same model",
@@ -597,7 +601,7 @@ describe("recoverEmbeddedRunAttempt", () => {
     },
   ])("$label", async (scenario) => {
     vi.mocked(sleepWithAbort).mockClear();
-    const { recovery, continueFromCurrentTranscript } = await recoverAfterTransportDrop({
+    const recoveryPromise = recoverAfterTransportDrop({
       errorMessage: scenario.errorMessage,
       errorBody: scenario.errorBody,
       fallbackConfigured: scenario.fallbackConfigured,
@@ -605,6 +609,16 @@ describe("recoverEmbeddedRunAttempt", () => {
       providerRetryMaxDelayMs: scenario.providerRetryMaxDelayMs,
       diagnostics: [],
     });
+    if (scenario.expectedAction === "error") {
+      await expect(recoveryPromise).rejects.toMatchObject({
+        reason: "rate_limit",
+        status: 429,
+        message: "Rate limited by openai; retry after 9897 seconds.",
+      });
+      expect(sleepWithAbort).not.toHaveBeenCalled();
+      return;
+    }
+    const { recovery, continueFromCurrentTranscript } = await recoveryPromise;
     expect(recovery.action).toBe(scenario.expectedAction);
     if (scenario.expectedSleepMs === undefined) {
       expect(sleepWithAbort).not.toHaveBeenCalled();
