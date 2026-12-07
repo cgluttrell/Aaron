@@ -221,12 +221,42 @@ describe("createEmbeddedRunFailoverRetryController", () => {
     expect(controller.transientRetryCount).toBe(0);
   });
 
+  it("ends a long rate-limit floor without occupying the retry lane", async () => {
+    const message = 'HTTP 429: {"error":{"type":"rate_limit_error"}}';
+    const retryAfterMs = resolveRetryAfterMs(message, Date.now(), {
+      headers: { "retry-after": "103666" },
+    });
+    expect(retryAfterMs).toBe(103_666_000);
+    const controller = createController(vi.fn(async () => false));
+    const onRetry = vi.fn();
+
+    await expect(
+      controller.maybeRetryTransient({ reason: "rate_limit", message, retryAfterMs, onRetry }),
+    ).rejects.toMatchObject({
+      reason: "rate_limit",
+      provider: "openai",
+      status: 429,
+      message: "Rate limited by openai; retry after 103666 seconds.",
+    });
+    expect(mocks.sleepWithAbort).not.toHaveBeenCalled();
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(controller.transientRetryCount).toBe(0);
+  });
+
+  it("continues a short rate-limit floor on the same model", async () => {
+    const controller = createController(vi.fn(async () => false));
+    await expect(
+      controller.maybeRetryTransient({ reason: "rate_limit", retryAfterMs: 10_000 }),
+    ).resolves.toBe(true);
+    expect(mocks.sleepWithAbort).toHaveBeenCalledWith(10_000, undefined);
+  });
+
   it.each([
     ["fallback", true, undefined, 30_000, "rate_limit", 9_897_000, false],
-    ["no fallback", false, undefined, 30_000, "rate_limit", 9_897_000, true],
-    ["replay-unsafe", true, false, 30_000, "rate_limit", 9_897_000, true],
-    ["disabled cap", true, undefined, 0, "rate_limit", 9_897_000, true],
-    ["absent cap", true, undefined, undefined, "rate_limit", 9_897_000, true],
+    ["no fallback", false, undefined, 30_000, "rate_limit", 9_897_000, "error"],
+    ["replay-unsafe", true, false, 30_000, "rate_limit", 9_897_000, "error"],
+    ["disabled cap", true, undefined, 0, "rate_limit", 9_897_000, false],
+    ["absent cap", true, undefined, undefined, "rate_limit", 9_897_000, false],
     ["inside cap", true, undefined, 30_000, "rate_limit", 20_000, true],
     ["non-rate limit", true, undefined, 30_000, "server_error", 60_000, true],
   ] as const)(
@@ -244,26 +274,35 @@ describe("createEmbeddedRunFailoverRetryController", () => {
       );
       controller.observeAttempt({ providerRetryMaxRetries: 3 });
       const onRetry = vi.fn();
-      await expect(
-        controller.maybeRetryTransient({
-          reason,
-          message,
-          retryAfterMs,
-          maxRetryDelayMs,
-          failoverEligible,
-          onRetry,
-        }),
-      ).resolves.toBe(expected);
-      expect(controller.transientRetryCount).toBe(expected ? 1 : 0);
-      if (expected) {
+      const retry = controller.maybeRetryTransient({
+        reason,
+        message,
+        retryAfterMs,
+        maxRetryDelayMs,
+        failoverEligible,
+        onRetry,
+      });
+      if (expected === "error") {
+        await expect(retry).rejects.toMatchObject({
+          reason: "rate_limit",
+          status: 429,
+          message: "Rate limited by openai; retry after 9897 seconds.",
+        });
+      } else {
+        await expect(retry).resolves.toBe(expected);
+      }
+      expect(controller.transientRetryCount).toBe(expected === true ? 1 : 0);
+      if (expected === true) {
         expect(mocks.sleepWithAbort).toHaveBeenCalledWith(retryAfterMs, undefined);
       } else {
         expect(mocks.sleepWithAbort).not.toHaveBeenCalled();
         expect(onRetry).not.toHaveBeenCalled();
-        const failoverLog = mocks.warn.mock.calls.at(-1)?.[0];
-        expect(failoverLog).toContain("rate-limit retry floor 9897000ms");
-        expect(failoverLog).toContain("retry.provider.maxRetryDelayMs=30000");
-        expect(failoverLog).toContain("failing over");
+        if (fallback && failoverEligible !== false && maxRetryDelayMs === 30_000) {
+          const failoverLog = mocks.warn.mock.calls.at(-1)?.[0];
+          expect(failoverLog).toContain("rate-limit retry floor 9897000ms");
+          expect(failoverLog).toContain("retry.provider.maxRetryDelayMs=30000");
+          expect(failoverLog).toContain("failing over");
+        }
       }
     },
   );
@@ -286,94 +325,91 @@ describe("createEmbeddedRunFailoverRetryController", () => {
     },
   );
 
-  it.each([false, true])(
-    "honors a floor beyond the native timer limit (abort=%s)",
-    async (abort) => {
-      const { sleepWithAbort } = await vi.importActual<typeof import("../../../infra/backoff.js")>(
-        "../../../infra/backoff.js",
-      );
-      vi.useFakeTimers();
-      mocks.sleepWithAbort.mockImplementation(sleepWithAbort);
-      const cancellation = new AbortController();
-      const dayMs = 24 * 60 * 60 * 1000;
-      const retryAfterMs = 30 * dayMs;
-      const ref = {
-        sessionId: "retry-wait-session",
-        runId: "retry-wait-run",
-        sessionKey: "agent:main:retry-wait",
-      };
-      const operation = createReplyOperation({
+  it.each([false, true])("tracks and cancels a bounded provider wait (abort=%s)", async (abort) => {
+    const { sleepWithAbort } = await vi.importActual<typeof import("../../../infra/backoff.js")>(
+      "../../../infra/backoff.js",
+    );
+    vi.useFakeTimers();
+    mocks.sleepWithAbort.mockImplementation(sleepWithAbort);
+    const cancellation = new AbortController();
+    const firstAdvanceMs = 1_001;
+    const retryAfterMs = 5 * 60 * 1_000;
+    const ref = {
+      sessionId: "retry-wait-session",
+      runId: "retry-wait-run",
+      sessionKey: "agent:main:retry-wait",
+    };
+    const operation = createReplyOperation({
+      ...ref,
+      turnKind: "visible",
+      resetTriggered: false,
+    });
+    const diagnosticOwner = createDiagnosticEmbeddedRunOwner(ref);
+    markDiagnosticEmbeddedRunStarted({ ...ref, owner: diagnosticOwner });
+    const lifecycle = createDeferredEmbeddedRunLifecycleManager(ref);
+    lifecycle.adopt(
+      createEmbeddedAttemptDeferredLifecycleOwner({
         ...ref,
-        turnKind: "visible",
-        resetTriggered: false,
-      });
-      const diagnosticOwner = createDiagnosticEmbeddedRunOwner(ref);
-      markDiagnosticEmbeddedRunStarted({ ...ref, owner: diagnosticOwner });
-      const lifecycle = createDeferredEmbeddedRunLifecycleManager(ref);
-      lifecycle.adopt(
-        createEmbeddedAttemptDeferredLifecycleOwner({
-          ...ref,
-          diagnosticOwner,
-          isCurrent: () => true,
-          onRetryWaitCompleted: () => operation.recordActivity(),
-          trajectoryRecorder: null,
-          clearActiveRun: () => closeDiagnosticEmbeddedRunOwner(diagnosticOwner),
-        }),
+        diagnosticOwner,
+        isCurrent: () => true,
+        onRetryWaitCompleted: () => operation.recordActivity(),
+        trajectoryRecorder: null,
+        clearActiveRun: () => closeDiagnosticEmbeddedRunOwner(diagnosticOwner),
+      }),
+    );
+    const deadlineAtMs = Date.now() + retryAfterMs;
+    try {
+      const controller = createController(
+        vi.fn(async () => false),
+        false,
+        cancellation.signal,
+        lifecycle.beginRetryWait,
       );
-      const deadlineAtMs = Date.now() + retryAfterMs;
-      try {
-        const controller = createController(
-          vi.fn(async () => false),
-          false,
-          cancellation.signal,
-          lifecycle.beginRetryWait,
+      let retried = false;
+      const retry = controller
+        .maybeRetryTransient({ reason: "rate_limit", retryAfterMs })
+        .then((result) => {
+          retried = result;
+          return result;
+        });
+      await vi.advanceTimersByTimeAsync(firstAdvanceMs);
+      const activity = getDiagnosticSessionActivitySnapshot(ref);
+      expect(activity.activeWorkKind).toBe("embedded_run");
+      expect(activity.activeRetryWaitDeadlineAtMs).toBe(deadlineAtMs);
+      expect(activity.lastProgressAgeMs).toBe(firstAdvanceMs);
+      expect(resolveRunStaleThresholdMs(activity)).toBe(600_000);
+      expect(isReplyRunEvidenceStale(operation)).toBe(false);
+      if (abort) {
+        const rejected = expect(retry).rejects.toMatchObject({ name: "AbortError" });
+        cancellation.abort();
+        expect(
+          getDiagnosticSessionActivitySnapshot(ref).activeRetryWaitDeadlineAtMs,
+        ).toBeUndefined();
+        await rejected;
+        expect(controller.transientRetryCount).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      } else {
+        await vi.advanceTimersByTimeAsync(retryAfterMs - firstAdvanceMs - 1);
+        expect(retried).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(retry).resolves.toBe(true);
+        expect(controller.transientRetryCount).toBe(1);
+        expect(
+          getDiagnosticSessionActivitySnapshot(ref).activeRetryWaitDeadlineAtMs,
+        ).toBeUndefined();
+        expect(getDiagnosticSessionActivitySnapshot(ref).lastProgressAgeMs).toBe(0);
+        expect(getDiagnosticSessionActivitySnapshot(ref).lastProgressReason).toBe(
+          "retry_wait:ended",
         );
-        let retried = false;
-        const retry = controller
-          .maybeRetryTransient({ reason: "rate_limit", retryAfterMs })
-          .then((result) => {
-            retried = result;
-            return result;
-          });
-        await vi.advanceTimersByTimeAsync(dayMs + 1);
-        const activity = getDiagnosticSessionActivitySnapshot(ref);
-        expect(activity.activeWorkKind).toBe("embedded_run");
-        expect(activity.activeRetryWaitDeadlineAtMs).toBe(deadlineAtMs);
-        expect(activity.lastProgressAgeMs).toBe(dayMs + 1);
-        expect(resolveRunStaleThresholdMs(activity)).toBe(retryAfterMs);
         expect(isReplyRunEvidenceStale(operation)).toBe(false);
-        if (abort) {
-          const rejected = expect(retry).rejects.toMatchObject({ name: "AbortError" });
-          cancellation.abort();
-          expect(
-            getDiagnosticSessionActivitySnapshot(ref).activeRetryWaitDeadlineAtMs,
-          ).toBeUndefined();
-          await rejected;
-          expect(controller.transientRetryCount).toBe(0);
-          expect(vi.getTimerCount()).toBe(0);
-        } else {
-          await vi.advanceTimersByTimeAsync(retryAfterMs - dayMs - 2);
-          expect(retried).toBe(false);
-          await vi.advanceTimersByTimeAsync(1);
-          await expect(retry).resolves.toBe(true);
-          expect(controller.transientRetryCount).toBe(1);
-          expect(
-            getDiagnosticSessionActivitySnapshot(ref).activeRetryWaitDeadlineAtMs,
-          ).toBeUndefined();
-          expect(getDiagnosticSessionActivitySnapshot(ref).lastProgressAgeMs).toBe(0);
-          expect(getDiagnosticSessionActivitySnapshot(ref).lastProgressReason).toBe(
-            "retry_wait:ended",
-          );
-          expect(isReplyRunEvidenceStale(operation)).toBe(false);
-        }
-      } finally {
-        await lifecycle.complete();
-        operation.complete();
-        vi.useRealTimers();
-        mocks.sleepWithAbort.mockImplementation(async () => {});
       }
-    },
-  );
+    } finally {
+      await lifecycle.complete();
+      operation.complete();
+      vi.useRealTimers();
+      mocks.sleepWithAbort.mockImplementation(async () => {});
+    }
+  });
 
   it("records the truncation when the window ends a budget that still has attempts", async () => {
     let nowMs = 1_000_000;

@@ -27,6 +27,7 @@ const MAX_OUTPUT_LIMIT_RETRIES = 1;
 const MAX_TRANSIENT_RETRY_TIME_MS = 90_000;
 const TRANSIENT_RETRY_BASE_DELAY_MS = 1_000;
 const TRANSIENT_RETRY_MAX_DELAY_MS = 30_000;
+const MAX_RATE_LIMIT_RETRY_WAIT_MS = 5 * 60_000;
 
 function resolveTransientRetryDelayMs(params: {
   retryNumber: number;
@@ -281,6 +282,7 @@ export function createEmbeddedRunFailoverRetryController(input: {
           | "retry_budget_exhausted"
           | "retry_delay_unavailable"
           | "retry_delay_exceeds_cap"
+          | "retry_delay_exceeds_wait_budget"
           | "wait_interrupted"
           | "backoff_completed",
       ) =>
@@ -317,7 +319,6 @@ export function createEmbeddedRunFailoverRetryController(input: {
         return false;
       }
       // Honor the SDK's retry-delay cap when replay-safe fallback is available.
-      // Otherwise a long Retry-After must wait: declining would end the turn.
       const retryDelayCapMs =
         retry.maxRetryDelayMs !== undefined &&
         Number.isFinite(retry.maxRetryDelayMs) &&
@@ -372,6 +373,27 @@ export function createEmbeddedRunFailoverRetryController(input: {
           `transient retry ${retry.retryAfterMs === Infinity ? "floor exceeds representable time" : "window elapsed"} for ${sanitizeForLog(provider)}/${sanitizeForLog(modelId)} after ${transientRetryCount}/${retryBudget} retries; stopping same-model retries`,
         );
         return false;
+      }
+      if (rateLimit && delayMs > MAX_RATE_LIMIT_RETRY_WAIT_MS) {
+        recordDecision("rejected", "retry_delay_exceeds_wait_budget");
+        log.warn(
+          `rate-limit retry wait ${delayMs}ms exceeds ${MAX_RATE_LIMIT_RETRY_WAIT_MS}ms budget for ${sanitizeForLog(provider)}/${sanitizeForLog(modelId)}; ending same-model retries`,
+        );
+        if (fallbackConfigured && retry.failoverEligible !== false) {
+          return false;
+        }
+        throw new FailoverError(
+          `Rate limited by ${provider}; retry after ${Math.ceil(delayMs / 1_000)} seconds.`,
+          {
+            reason: "rate_limit",
+            provider,
+            model: modelId,
+            profileId: preparedRuntime.snapshot().lastProfileId,
+            sessionId: input.getSessionId(),
+            lane: globalLane,
+            status: resolveFailoverStatus("rate_limit"),
+          },
+        );
       }
       log.warn(
         `transient same-model retry ${retryCount + 1}/${retryBudget} for ${sanitizeForLog(provider)}/${sanitizeForLog(modelId)} reason=${retry.reason}: delayMs=${delayMs}`,
