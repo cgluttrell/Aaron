@@ -126,6 +126,13 @@ function countProviderAttempts(provider: string): number {
 describe("getReplyFromConfig fallback availability", () => {
   it.each([
     {
+      title: "delivers a long Retry-After failure for an explicit user model override",
+      provider: "openai",
+      errorMessage: "429 rate limit exceeded; Retry-After: 3600",
+      toolMetas: [],
+      loginCommand: undefined,
+    },
+    {
       title: "returns the pinned rate-limit surface through the reply entry",
       provider: "openai",
       errorMessage: RATE_LIMIT_ERROR_MESSAGE,
@@ -300,7 +307,14 @@ describe("getReplyFromConfig fallback availability", () => {
       expect(delivered[0]?.kind).toBe("final");
       expect(delivered[0]?.payload.isError).toBe(true);
       expect(delivered[0]?.payload.text?.trim().length).toBeGreaterThan(0);
-      if (errorMessage === RATE_LIMIT_ERROR_MESSAGE) {
+      if (errorMessage.includes("Retry-After: 3600")) {
+        expect(countProviderAttempts("openai")).toBe(1);
+        expect(sleepWithAbortMock).not.toHaveBeenCalled();
+        expect(text).toContain("Rate limited by openai; retry after 3600 seconds.");
+        expect(delivered[0]?.payload.text).toContain(
+          "Rate limited by openai; retry after 3600 seconds.",
+        );
+      } else if (errorMessage === RATE_LIMIT_ERROR_MESSAGE) {
         expect(countProviderAttempts("openai")).toBeGreaterThan(2);
         expect(text).toContain("The AI service needs a short break");
         expect(delivered[0]?.payload.text).toContain("The AI service needs a short break");
