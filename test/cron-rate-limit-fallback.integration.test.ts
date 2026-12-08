@@ -305,7 +305,9 @@ describe("cron agentTurn rate-limit fallback", () => {
           if (process.env.T6200_TIMING === "1") {
             eventLoopDelay.enable();
           }
-          cleanup.push(() => eventLoopDelay.disable());
+          cleanup.push(() => {
+            eventLoopDelay.disable();
+          });
           timing("gateway_start_before");
           const gateway = await startGatewayWithClient({
             portClaim: gatewayPortClaim,
