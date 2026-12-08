@@ -4,6 +4,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import path from "node:path";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { expectDefined } from "@openclaw/normalization-core";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -84,6 +85,14 @@ describe("cron agentTurn rate-limit fallback", () => {
       const requestCounts = new Map<string, number>();
       const providerErrors: string[] = [];
       let responseSequence = 0;
+      if (process.env.T6200_TIMING !== "0") {
+        vi.stubEnv("T6200_TIMING", "1");
+      }
+      const timing = (label: string, details = "") => {
+        if (process.env.T6200_TIMING === "1") {
+          console.log(`[t6200-timing] ${label} t=${Date.now()} ${details}`);
+        }
+      };
 
       const setScenario = (
         pair: (typeof PROVIDER_PAIRS)[keyof typeof PROVIDER_PAIRS],
@@ -292,6 +301,12 @@ describe("cron agentTurn rate-limit fallback", () => {
             return deferred;
           };
           unstartedGatewayPortClaim = undefined;
+          const eventLoopDelay = monitorEventLoopDelay();
+          if (process.env.T6200_TIMING === "1") {
+            eventLoopDelay.enable();
+          }
+          cleanup.push(() => eventLoopDelay.disable());
+          timing("gateway_start_before");
           const gateway = await startGatewayWithClient({
             portClaim: gatewayPortClaim,
             cfg,
@@ -309,6 +324,7 @@ describe("cron agentTurn rate-limit fallback", () => {
               }
             },
           });
+          timing("gateway_start_after");
           cleanup.push(async () => {
             await runQaGatewayFixture(
               () => disconnectGatewayClient(gateway.client),
@@ -321,17 +337,43 @@ describe("cron agentTurn rate-limit fallback", () => {
             catalogMode: "static",
           });
 
-          const addGenericJob = async (agentId: string) =>
-            await gateway.client.request<{ id: string }>("cron.add", {
-              name: `Rate limit fallback ${agentId}`,
-              agentId,
-              enabled: true,
-              schedule: { kind: "every", everyMs: 86_400_000 },
-              sessionTarget: "isolated",
-              wakeMode: "next-heartbeat",
-              payload: { kind: "agentTurn", message: "Reply with the single word done." },
-              delivery: { mode: "none" },
-            } satisfies CronJobCreate);
+          let addNumber = 0;
+          const addGenericJob = async (agentId: string) => {
+            const number = ++addNumber;
+            timing("cron_add_before", `number=${number}`);
+            try {
+              const result = await gateway.client.request<{ id: string }>("cron.add", {
+                name: `Rate limit fallback ${agentId}`,
+                agentId,
+                enabled: true,
+                schedule: { kind: "every", everyMs: 86_400_000 },
+                sessionTarget: "isolated",
+                wakeMode: "next-heartbeat",
+                payload: { kind: "agentTurn", message: "Reply with the single word done." },
+                delivery: { mode: "none" },
+              } satisfies CronJobCreate);
+              timing("cron_add_response", `number=${number}`);
+              if (number === 1 && process.env.T6200_TIMING === "1") {
+                timing(
+                  "event_loop_after_first_add",
+                  `maxMs=${eventLoopDelay.max / 1e6} p99Ms=${eventLoopDelay.percentile(99) / 1e6}`,
+                );
+              }
+              return result;
+            } catch (error) {
+              timing(
+                "cron_add_error",
+                `number=${number} error=${error instanceof Error ? error.name : "unknown"}`,
+              );
+              if (number === 1 && process.env.T6200_TIMING === "1") {
+                timing(
+                  "event_loop_after_first_add",
+                  `maxMs=${eventLoopDelay.max / 1e6} p99Ms=${eventLoopDelay.percentile(99) / 1e6}`,
+                );
+              }
+              throw error;
+            }
+          };
 
           const startedAtMs = Date.now();
           const stage = (label: string) => {
@@ -363,6 +405,14 @@ describe("cron agentTurn rate-limit fallback", () => {
             });
 
           stage("gateway startup settled");
+          timing("startup_settled");
+          if (process.env.T6200_TIMING === "1") {
+            timing(
+              "event_loop_startup_settled",
+              `maxMs=${eventLoopDelay.max / 1e6} p99Ms=${eventLoopDelay.percentile(99) / 1e6}`,
+            );
+            eventLoopDelay.reset();
+          }
           const warnLogs = createWarnLogCapture("cron-rate-limit-fallback");
           cleanup.push(() => warnLogs.cleanup());
 

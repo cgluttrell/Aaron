@@ -129,6 +129,12 @@ async function runEnrolledCronRuntimeMutation<Type extends CronRuntimeMutationTy
           let preparation: ReturnType<typeof params.prepare> | undefined;
           const admission = createSqliteWorkerOperationAdmission((request, grant) => {
             const facts = request.facts;
+            const timingStart = Date.now();
+            if (process.env.T6200_TIMING === "1") {
+              console.log(
+                `[t6200-timing] host_start t=${timingStart} nonce=${nonce} stage=${request.stage}`,
+              );
+            }
             const port =
               isRecord(facts) && facts.preparationPort instanceof MessagePort
                 ? facts.preparationPort
@@ -146,6 +152,11 @@ async function runEnrolledCronRuntimeMutation<Type extends CronRuntimeMutationTy
                   // SAFETY: this private worker supplies the selected command's typed transaction facts.
                   facts.preparation as CronRuntimeMutationContracts[Type]["facts"],
                 );
+                if (process.env.T6200_TIMING === "1") {
+                  console.log(
+                    `[t6200-timing] host_prepare_return t=${Date.now()} nonce=${nonce} stage=${request.stage} prepareMs=${Date.now() - timingStart}`,
+                  );
+                }
                 port.postMessage(preparation.value, []);
                 phase = "commit";
               } else {
@@ -153,6 +164,11 @@ async function runEnrolledCronRuntimeMutation<Type extends CronRuntimeMutationTy
                   throw new Error("Cron mutation has no prepared outcome");
                 }
                 preparation.assertCurrent();
+                if (process.env.T6200_TIMING === "1") {
+                  console.log(
+                    `[t6200-timing] host_prepare_return t=${Date.now()} nonce=${nonce} stage=${request.stage} prepareMs=${Date.now() - timingStart}`,
+                  );
+                }
                 bytes = facts.bytes;
                 phase = "settling";
               }
@@ -160,7 +176,17 @@ async function runEnrolledCronRuntimeMutation<Type extends CronRuntimeMutationTy
               port?.close();
             }
             if (!grant()) {
+              if (process.env.T6200_TIMING === "1") {
+                console.log(
+                  `[t6200-timing] host_grant_expired t=${Date.now()} nonce=${nonce} stage=${request.stage} elapsedMs=${Date.now() - timingStart}`,
+                );
+              }
               throw new Error("Cron mutation admission expired");
+            }
+            if (process.env.T6200_TIMING === "1") {
+              console.log(
+                `[t6200-timing] host_granted t=${Date.now()} nonce=${nonce} stage=${request.stage} elapsedMs=${Date.now() - timingStart}`,
+              );
             }
           }, authority.attachment);
           authority.observe(admission, retained);

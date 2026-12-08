@@ -35,14 +35,32 @@ export function prepareCronRuntimeMutation<Type extends CronRuntimeMutationType>
 ): CronRuntimeMutationContracts[Type]["preparation"] {
   const { port1, port2 } = new MessageChannel();
   try {
-    requestSqliteWorkerOperationAdmission(
-      {
-        stage: "transaction",
-        facts: { nonce, preparation: facts, preparationPort: port2 },
-        deadlineMs: CRON_MUTATION_ADMISSION_DEADLINE_MS,
-      },
-      [port2],
-    );
+    const timingStart = Date.now();
+    if (process.env.T6200_TIMING === "1") {
+      console.log(`[t6200-timing] worker_send t=${timingStart} nonce=${nonce} stage=transaction`);
+    }
+    try {
+      requestSqliteWorkerOperationAdmission(
+        {
+          stage: "transaction",
+          facts: { nonce, preparation: facts, preparationPort: port2 },
+          deadlineMs: CRON_MUTATION_ADMISSION_DEADLINE_MS,
+        },
+        [port2],
+      );
+      if (process.env.T6200_TIMING === "1") {
+        console.log(
+          `[t6200-timing] worker_granted t=${Date.now()} nonce=${nonce} stage=transaction elapsedMs=${Date.now() - timingStart}`,
+        );
+      }
+    } catch (error) {
+      if (process.env.T6200_TIMING === "1") {
+        console.log(
+          `[t6200-timing] worker_error t=${Date.now()} nonce=${nonce} stage=transaction elapsedMs=${Date.now() - timingStart} error=${error instanceof Error ? error.name : "unknown"}`,
+        );
+      }
+      throw error;
+    }
     // SAFETY: the private port receives only this command's host-owned policy preparation.
     const preparation = receiveMessageOnPort(port1)?.message as
       | CronRuntimeMutationContracts[Type]["preparation"]
@@ -69,9 +87,27 @@ export function retainCronRuntimeMutationOutcome<Type extends CronRuntimeMutatio
     nonce,
     receiptAuthority: prepareCronReceiptAuthorityPublication(db),
   });
-  requestSqliteWorkerOperationAdmission(
-    { stage: "commit", facts: { nonce, bytes }, deadlineMs: CRON_MUTATION_ADMISSION_DEADLINE_MS },
-    [bytes.buffer],
-  );
+  const timingStart = Date.now();
+  if (process.env.T6200_TIMING === "1") {
+    console.log(`[t6200-timing] worker_send t=${timingStart} nonce=${nonce} stage=commit`);
+  }
+  try {
+    requestSqliteWorkerOperationAdmission(
+      { stage: "commit", facts: { nonce, bytes }, deadlineMs: CRON_MUTATION_ADMISSION_DEADLINE_MS },
+      [bytes.buffer],
+    );
+    if (process.env.T6200_TIMING === "1") {
+      console.log(
+        `[t6200-timing] worker_granted t=${Date.now()} nonce=${nonce} stage=commit elapsedMs=${Date.now() - timingStart}`,
+      );
+    }
+  } catch (error) {
+    if (process.env.T6200_TIMING === "1") {
+      console.log(
+        `[t6200-timing] worker_error t=${Date.now()} nonce=${nonce} stage=commit elapsedMs=${Date.now() - timingStart} error=${error instanceof Error ? error.name : "unknown"}`,
+      );
+    }
+    throw error;
+  }
   return { nonce };
 }
