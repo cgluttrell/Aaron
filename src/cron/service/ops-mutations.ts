@@ -212,7 +212,8 @@ export async function add(
           declarativeFields(nextJob, includeEnabled),
         )
       ) {
-        if (!state.store) {
+        const currentStore = state.store;
+        if (!currentStore) {
           throw new Error("Cron declaration has no loaded store");
         }
         const snapshot = snapshotStoreForRollback(state);
@@ -220,8 +221,8 @@ export async function add(
           persistCronJobMutation({
             state,
             source,
-            previous: state.store,
-            next: state.store,
+            previous: currentStore,
+            next: currentStore,
             method: "cron.add",
             onSettled,
             assertCurrent: opts?.commitGuard,
@@ -282,10 +283,11 @@ export async function add(
       toolsAllowProvenance: opts?.toolsAllowProvenance,
     });
     reconcileCronOperatorSource({ job, captured: opts?.operatorSource });
-    if (!snapshot.store) {
+    const previousStore = snapshot.store;
+    if (!previousStore) {
       throw new Error("Cron add has no loaded store");
     }
-    const nextStore = { ...snapshot.store, jobs: [...structuredClone(snapshot.store.jobs), job] };
+    const nextStore = { ...previousStore, jobs: [...structuredClone(previousStore.jobs), job] };
 
     // Mutation notifications describe durable state, so publish them only
     // after the write succeeds instead of leaking a rolled-back transition.
@@ -301,7 +303,7 @@ export async function add(
       persistCronJobMutation({
         state,
         source,
-        previous: snapshot.store,
+        previous: previousStore,
         next: nextStore,
         method: "cron.add",
         onSettled,
