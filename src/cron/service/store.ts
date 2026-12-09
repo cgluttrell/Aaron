@@ -415,6 +415,7 @@ export async function persistCronJobMutation(params: {
   afterPublish?: () => void;
   suppressScheduledJobId?: string;
   postPersistNotifications?: DeferredCronNotifications;
+  onSettled?: (outcome: "committed" | "not-committed" | "unknown") => void;
 }): Promise<void> {
   const { state, source } = params;
   assertCronStoreCanPersist(params.next);
@@ -518,6 +519,7 @@ export async function persistCronJobMutation(params: {
       }
     },
     onSettled(outcome) {
+      params.onSettled?.(outcome);
       if (!published && outcome === "unknown") {
         noteCronJobsStoreCommit(source.storeKey);
         loadedCronStoreRevisions.set(state, { revision: -1 });

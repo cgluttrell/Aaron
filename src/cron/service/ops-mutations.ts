@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { AgentDeletionCommitUncertainError } from "../../agents/agent-lifecycle-registry.js";
+import { SqliteWorkerAdmissionTimeoutError } from "../../infra/sqlite-worker-contract.js";
 import {
   type CronActiveJobMarker,
   noteActiveCronJobRemoval,
@@ -60,11 +61,43 @@ import {
   ensureLoadedForOperation,
   persistCronJobMutation,
   snapshotStoreForRollback,
+  type CronRollbackSnapshot,
   warnIfDisabled,
 } from "./store.js";
 import { armTimer } from "./timer.js";
 
 const RETRY_ADD_AFTER_SESSION_CLEANUP = new Error("retry add after session cleanup");
+
+async function persistAddWithAdmissionRetry<T>(
+  state: CronServiceState,
+  snapshot: CronRollbackSnapshot,
+  persist: (onSettled: (outcome: "committed" | "not-committed" | "unknown") => void) => Promise<T>,
+): Promise<T> {
+  let settlement: "committed" | "not-committed" | "unknown" | undefined;
+  const startedAtMs = Date.now();
+  try {
+    return await persist((outcome) => {
+      settlement = outcome;
+    });
+  } catch (error) {
+    if (!(error instanceof SqliteWorkerAdmissionTimeoutError) || settlement !== "not-committed") {
+      throw error;
+    }
+    // The worker certified rollback; discard any in-memory draft before a single new attempt.
+    state.store = snapshot.store ? structuredClone(snapshot.store) : null;
+    state.durableNextRunAtMsByJobId = new Map(snapshot.durableNextRunAtMsByJobId);
+    state.deps.log.warn(
+      {
+        operation: "cron.add",
+        stage: "unknown",
+        waitedMs: Date.now() - startedAtMs,
+        err: String(error),
+      },
+      "cron: cron.add admission delayed; retrying once",
+    );
+    return await persist(() => {});
+  }
+}
 
 /** Cancels only caller-corroborated definitions while the durable lifecycle fence holds. */
 export async function quiesceJobs(
@@ -182,30 +215,40 @@ export async function add(
         if (!state.store) {
           throw new Error("Cron declaration has no loaded store");
         }
-        await persistCronJobMutation({
-          state,
-          source,
-          previous: state.store,
-          next: state.store,
-          method: "cron.add",
-          assertCurrent: opts?.commitGuard,
-          agentId,
-          expectedJob: { id: existing.id, configRevision: resolveCronJobConfigRevision(existing) },
-        });
+        const snapshot = snapshotStoreForRollback(state);
+        await persistAddWithAdmissionRetry(state, snapshot, (onSettled) =>
+          persistCronJobMutation({
+            state,
+            source,
+            previous: state.store,
+            next: state.store,
+            method: "cron.add",
+            onSettled,
+            assertCurrent: opts?.commitGuard,
+            agentId,
+            expectedJob: {
+              id: existing.id,
+              configRevision: resolveCronJobConfigRevision(existing),
+            },
+          }),
+        );
         const committedJob = findJobOrThrow(state, existing.id);
         return { ...committedJob, created: false, updated: false, job: committedJob };
       }
       const snapshot = snapshotStoreForRollback(state);
-      const committedJob = await persistUpdatedJob({
-        state,
-        snapshot,
-        previousJob: existing,
-        nextJob,
-        source,
-        commitGuard: opts?.commitGuard,
-        agentId,
-        mutationMethod: "cron.add",
-      });
+      const committedJob = await persistAddWithAdmissionRetry(state, snapshot, (onSettled) =>
+        persistUpdatedJob({
+          state,
+          snapshot,
+          previousJob: existing,
+          nextJob,
+          source,
+          commitGuard: opts?.commitGuard,
+          agentId,
+          mutationMethod: "cron.add",
+          onSettled,
+        }),
+      );
       return { ...committedJob, created: false, updated: true, job: committedJob };
     }
 
@@ -254,40 +297,43 @@ export async function add(
       },
     );
 
-    await persistCronJobMutation({
-      state,
-      source,
-      previous: snapshot.store,
-      next: nextStore,
-      method: "cron.add",
-      assertCurrent: opts?.commitGuard,
-      agentId,
-      postPersistNotifications,
-      suppressScheduledJobId: job.id,
-      afterPublish: () => {
-        armTimer(state);
-        const committedJob = findJobOrThrow(state, job.id);
+    await persistAddWithAdmissionRetry(state, snapshot, (onSettled) =>
+      persistCronJobMutation({
+        state,
+        source,
+        previous: snapshot.store,
+        next: nextStore,
+        method: "cron.add",
+        onSettled,
+        assertCurrent: opts?.commitGuard,
+        agentId,
+        postPersistNotifications,
+        suppressScheduledJobId: job.id,
+        afterPublish: () => {
+          armTimer(state);
+          const committedJob = findJobOrThrow(state, job.id);
 
-        state.deps.log.info(
-          {
-            jobId: committedJob.id,
-            jobName: committedJob.name,
+          state.deps.log.info(
+            {
+              jobId: committedJob.id,
+              jobName: committedJob.name,
+              nextRunAtMs: committedJob.state.nextRunAtMs,
+              schedulerNextWakeAtMs: nextWakeAtMs(state) ?? null,
+              timerArmed: state.timer !== null,
+              cronEnabled: state.deps.cronEnabled,
+            },
+            "cron: job added",
+          );
+
+          emit(state, {
+            jobId: job.id,
+            action: "added",
+            job: committedJob,
             nextRunAtMs: committedJob.state.nextRunAtMs,
-            schedulerNextWakeAtMs: nextWakeAtMs(state) ?? null,
-            timerArmed: state.timer !== null,
-            cronEnabled: state.deps.cronEnabled,
-          },
-          "cron: job added",
-        );
-
-        emit(state, {
-          jobId: job.id,
-          action: "added",
-          job: committedJob,
-          nextRunAtMs: committedJob.state.nextRunAtMs,
-        });
-      },
-    });
+          });
+        },
+      }),
+    );
     const committedJob = findJobOrThrow(state, job.id);
     return declarationKey ? { ...committedJob, created: true, job: committedJob } : committedJob;
   }).catch(async (error: unknown) => {
