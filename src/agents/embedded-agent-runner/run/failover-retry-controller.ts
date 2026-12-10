@@ -75,6 +75,9 @@ const MAX_RATE_LIMIT_ATTEMPTS = 16;
 const MAX_OVERLOAD_PROFILE_ROTATIONS = 1;
 const MAX_RATE_LIMIT_PROFILE_ROTATIONS = 1;
 const RETRY_SLEEP_CHUNK_MS = 24 * 60 * 60 * 1000;
+// Fork T6116 (ported from stable 92f3c56255d): a same-model rate-limit wait never
+// holds the run's lane for longer than this, whatever Retry-After the provider sends.
+const MAX_RATE_LIMIT_RETRY_WAIT_MS = 5 * 60_000;
 
 type PreparedRuntime = Awaited<ReturnType<typeof prepareEmbeddedRunRuntime>>;
 export type EmbeddedRunFailoverRetryController = ReturnType<
@@ -337,6 +340,7 @@ export function createEmbeddedRunFailoverRetryController(input: {
           | "retry_budget_exhausted"
           | "retry_delay_unavailable"
           | "retry_delay_exceeds_cap"
+          | "retry_delay_exceeds_wait_budget"
           | "wait_interrupted"
           | "backoff_completed",
       ) =>
@@ -469,6 +473,29 @@ export function createEmbeddedRunFailoverRetryController(input: {
           `transient retry ${retry.retryAfterMs === Infinity ? "floor exceeds representable time" : "window elapsed"} for ${sanitizeForLog(provider)}/${sanitizeForLog(modelId)} after ${transientRetryCount}/${retryBudget} retries; stopping same-model retries`,
         );
         return false;
+      }
+      if (rateLimit && delayMs > MAX_RATE_LIMIT_RETRY_WAIT_MS) {
+        recordDecision("rejected", "retry_delay_exceeds_wait_budget");
+        log.warn(
+          `rate-limit retry wait ${delayMs}ms exceeds ${MAX_RATE_LIMIT_RETRY_WAIT_MS}ms budget for ${sanitizeForLog(provider)}/${sanitizeForLog(modelId)}; ending same-model retries`,
+        );
+        // A replay-safe fallback takes over; otherwise end the turn with the
+        // provider's rate limit instead of sleeping through it on this lane.
+        if (fallbackConfigured && retry.failoverEligible !== false) {
+          return false;
+        }
+        throw new FailoverError(
+          `Rate limited by ${provider}; retry after ${Math.ceil(delayMs / 1_000)} seconds.`,
+          {
+            reason: "rate_limit",
+            provider,
+            model: modelId,
+            profileId: preparedRuntime.snapshot().lastProfileId,
+            sessionId: input.getSessionId(),
+            lane: globalLane,
+            status: resolveFailoverStatus("rate_limit"),
+          },
+        );
       }
       if (rateLimit) {
         try {

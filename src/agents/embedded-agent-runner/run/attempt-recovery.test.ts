@@ -555,8 +555,9 @@ describe("recoverEmbeddedRunAttempt", () => {
   const pacingNow = Date.parse("2026-06-11T00:00:00.000Z");
   it.each<[number, TransportDropScenario, boolean?]>([
     [
-      3_600_000,
-      { errorMessage: "429 rate_limit_exceeded; Retry-After: 3600", diagnostics: [] },
+      // Fork T6116: the longest floor still slept on the same model is the 5-minute budget.
+      300_000,
+      { errorMessage: "429 rate_limit_exceeded; Retry-After: 300", diagnostics: [] },
       true,
     ],
     [
@@ -590,12 +591,6 @@ describe("recoverEmbeddedRunAttempt", () => {
     [11_054, promptError(providerError(undefined, "Please try again in 11.054s."))],
     [12_000, promptError(providerError({ "retry-after": "7" }, "Retry-After: 12"))],
     [
-      65 * 60_000,
-      {
-        errorMessage: `429 rate_limit_exceeded; Retry-After: ${new Date(pacingNow + 65 * 60_000).toUTCString()}`,
-      },
-    ],
-    [
       7000,
       projectProviderError(
         providerError(new Headers(retryHeaders("335")), "Please try again in 1s."),
@@ -623,6 +618,23 @@ describe("recoverEmbeddedRunAttempt", () => {
         }),
       );
     }
+  });
+
+  // Fork T6116 (ported from stable 92f3c56255d): a floor beyond the 5-minute same-model
+  // wait budget ends the turn with the provider's rate limit instead of holding the lane.
+  it("surfaces a Retry-After HTTP date 65 minutes ahead instead of sleeping it", async () => {
+    using clock = vi.spyOn(Date, "now");
+    clock.mockReturnValue(pacingNow);
+    vi.mocked(sleepWithAbort).mockClear();
+    await expect(
+      recoverAfterTransportDrop({
+        errorMessage: `429 rate_limit_exceeded; Retry-After: ${new Date(pacingNow + 65 * 60_000).toUTCString()}`,
+      }),
+    ).rejects.toMatchObject({
+      reason: "rate_limit",
+      message: "Rate limited by openai; retry after 3900 seconds.",
+    });
+    expect(sleepWithAbort).not.toHaveBeenCalled();
   });
 
   it("surfaces over-cap rate limits after tool work without replay or rotation", async () => {

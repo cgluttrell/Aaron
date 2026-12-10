@@ -233,8 +233,9 @@ it.each([-90_000, 0, 90_000])(
 it.each([
   ["fallback", undefined, 30_000, "rate_limit", 9_897_000, false],
   ["replay-unsafe", false, 30_000, "rate_limit", 9_897_000, false],
-  ["disabled cap", undefined, 0, "rate_limit", 9_897_000, true],
-  ["absent cap", undefined, undefined, "rate_limit", 9_897_000, true],
+  // Fork T6116: past the 5-minute same-model wait budget, a configured fallback takes over.
+  ["disabled cap", undefined, 0, "rate_limit", 9_897_000, false],
+  ["absent cap", undefined, undefined, "rate_limit", 9_897_000, false],
   ["inside cap", undefined, 30_000, "rate_limit", 20_000, true],
   ["replay-unsafe at cap", false, 30_000, "rate_limit", 30_000, true],
   ["non-rate limit", undefined, 30_000, "server_error", 60_000, true],
@@ -259,29 +260,85 @@ it.each([
   },
 );
 
-it.each([false, true])("honors a floor beyond the native timer limit (abort=%s)", async (abort) => {
+// Fork T6116 (ported from stable 92f3c56255d): a same-model rate-limit wait is bounded at
+// five minutes, so a floor beyond the native timer limit is no longer slept. The wait that
+// remains is still tracked and cancellable.
+it.each([false, true])("tracks and cancels a bounded provider wait (abort=%s)", async (abort) => {
   await useRealSleep();
   const cancellation = new AbortController();
-  const dayMs = 24 * 60 * 60 * 1000;
-  const retryAfterMs = 30 * dayMs;
+  const retryAfterMs = 5 * 60_000;
   controller = createRetryController({ runParams: { abortSignal: cancellation.signal } });
   const settled = vi.fn((result: boolean) => result);
   const retry = controller
     .maybeRetryTransient({ reason: "rate_limit", retryAfterMs })
     .then(settled);
-  await vi.advanceTimersByTimeAsync(dayMs + 1);
+  await vi.advanceTimersByTimeAsync(60_001);
   expect(settled).not.toHaveBeenCalled();
   if (abort) {
     const rejected = expect(retry).rejects.toMatchObject({ name: "AbortError" });
     cancellation.abort();
     await rejected;
   } else {
-    await vi.advanceTimersByTimeAsync(retryAfterMs - dayMs - 2);
+    await vi.advanceTimersByTimeAsync(retryAfterMs - 60_002);
     expect(settled).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await expect(retry).resolves.toBe(true);
   }
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("ends a rate-limit floor past the wait budget without a fallback, and never sleeps it", async () => {
+  for (const retryAfterMs of [5 * 60_000 + 1, 30 * 24 * 60 * 60 * 1000]) {
+    sleep.mockClear();
+    onRetry.mockClear();
+    controller = createRetryController();
+    await expect(
+      controller.maybeRetryTransient({ reason: "rate_limit", retryAfterMs, onRetry }),
+    ).rejects.toMatchObject({
+      reason: "rate_limit",
+      provider: "openai",
+      status: 429,
+      message: `Rate limited by openai; retry after ${Math.ceil(retryAfterMs / 1_000)} seconds.`,
+    });
+    expectNoRetry();
+    expect(controller.transientRetryCount).toBe(0);
+  }
+});
+
+it("hands a rate-limit floor past the wait budget to a configured fallback", async () => {
+  controller = createRetryController({
+    fallbackConfigured: true,
+    runParams: { timeoutMs: 2_147_483_647 },
+  });
+  await checkRetry({ reason: "rate_limit", retryAfterMs: 5 * 60_000 + 1, onRetry }, false);
+  expectNoRetry();
+});
+
+it("ends a replay-unsafe floor past the wait budget even with a fallback configured", async () => {
+  controller = createRetryController({
+    fallbackConfigured: true,
+    runParams: { timeoutMs: 2_147_483_647 },
+  });
+  await expect(
+    controller.maybeRetryTransient({
+      reason: "rate_limit",
+      retryAfterMs: 9_897_000,
+      failoverEligible: false,
+      onRetry,
+    }),
+  ).rejects.toMatchObject({
+    reason: "rate_limit",
+    status: 429,
+    message: "Rate limited by openai; retry after 9897 seconds.",
+  });
+  expectNoRetry();
+});
+
+it("still sleeps a rate-limit floor of exactly the wait budget on the same model", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  controller = createRetryController();
+  await checkRetry({ reason: "rate_limit", retryAfterMs: 5 * 60_000, onRetry });
+  expect(sleep).toHaveBeenCalledWith(5 * 60_000, undefined);
 });
 
 it("does not truncate a provider wait to fit the remaining outage window", async () => {
