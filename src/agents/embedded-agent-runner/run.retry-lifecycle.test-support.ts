@@ -410,6 +410,39 @@ describe("direct embedded retry lifecycle", () => {
     },
   );
 
+  // Fork T6121 (ported from stable 34293fb6662, which tested it at the reply entry): with
+  // no model fallback, as for an explicit user model override, a Retry-After past the
+  // five-minute same-model budget (T6116) ends the run after one attempt, without sleeping.
+  it("ends a run on a long Retry-After with no fallback after one attempt, without sleeping", async () => {
+    const { sleepWithAbort } = await import("../../infra/backoff.js");
+    const mockedSleep = vi.mocked(sleepWithAbort);
+    mockedSleep.mockClear();
+    const providerError = "429 rate limit exceeded; Retry-After: 3600";
+    let attempts = 0;
+    mockedRunEmbeddedAttempt.mockImplementation(async () => {
+      attempts += 1;
+      const assistant = makeRetryAssistant(true, providerError);
+      return session.makeAttemptResult({
+        lastAssistant: assistant,
+        currentAttemptAssistant: assistant,
+      });
+    });
+    await expect(
+      run({
+        ...session.runParams,
+        provider: "mock",
+        model: "model",
+        timeoutMs: 30 * 60_000,
+      }),
+    ).rejects.toMatchObject({
+      // The shared harness mocks FailoverError; name and message carry through.
+      name: "FailoverError",
+      message: "Rate limited by mock; retry after 3600 seconds.",
+    });
+    expect(attempts).toBe(1);
+    expect(mockedSleep).not.toHaveBeenCalledWith(3_600_000, expect.anything());
+  });
+
   it.each(["assistant", "prompt"] as const)(
     "explains exhausted rate-limit retries through the replay-safe %s failure path",
     async (source) => {
@@ -449,9 +482,11 @@ describe("direct embedded retry lifecycle", () => {
   );
 
   it.each([
-    { progress: false, retryAfterSeconds: 3_600 },
-    { progress: true, retryAfterSeconds: 3_600 },
-    { progress: false, retryAfterSeconds: 30 * 24 * 60 * 60 },
+    // Fork T6125 (ported from stable b754de124e8): floors within the 5-minute same-model
+    // wait budget (T6116), so the wait is entered and then cancelled.
+    { progress: false, retryAfterSeconds: 120 },
+    { progress: true, retryAfterSeconds: 120 },
+    { progress: false, retryAfterSeconds: 300 },
   ])(
     "cancels retry waits on lane expiry or caller abort after progress (progress=$progress, floor=$retryAfterSeconds)",
     async ({ progress, retryAfterSeconds }) => {
