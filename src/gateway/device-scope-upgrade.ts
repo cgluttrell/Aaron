@@ -44,6 +44,19 @@ export class ScopeUpgradeCoordinator {
 
   constructor(scheduler: GatewayScheduler) {
     this.scheduler = scheduler.scope();
+    // Scheduler retirement is a fallback; the Gateway close prelude fences
+    // observers earlier while received execution retains recovery authority.
+    if (this.scheduler.signal.aborted) {
+      void this.close();
+    } else {
+      this.scheduler.signal.addEventListener(
+        "abort",
+        () => {
+          void this.close();
+        },
+        { once: true },
+      );
+    }
   }
 
   private bindGatewayLifetime(): void {
@@ -148,7 +161,11 @@ export class ScopeUpgradeCoordinator {
         }
       });
     }
-    return await racePromiseWithAbortSignal(entry.resultPromise, getAsyncWorkSignal());
+    const observerSignal = getAsyncWorkSignal();
+    return await racePromiseWithAbortSignal(
+      entry.resultPromise,
+      observerSignal ? AbortSignal.any([observerSignal, this.work.signal]) : this.work.signal,
+    );
   }
 
   private async waitForResult(entry: UpgradeEntry): Promise<ScopeUpgradeWaitResult | null> {

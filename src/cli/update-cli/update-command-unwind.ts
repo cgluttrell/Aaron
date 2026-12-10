@@ -1,11 +1,15 @@
 import { formatErrorMessage } from "../../infra/errors.js";
 import { createUpdateErrorFact } from "../../infra/update-failure-facts.js";
+import { getUpdateRun } from "../../infra/update-run-ledger.js";
 import { assertUpdateRecoveryAdmission } from "../../infra/update-run-recovery-admission.js";
 import { UpdateRecoveryRequiredError } from "../../infra/update-run-recovery.js";
 import { hasCommandProcessCleanupError } from "../../process/exec-result.js";
 import { withCommandProcessScope } from "../../process/exec-spawn.js";
+import { ExitError } from "../../runtime.js";
 import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
 import type { UpdateCommandOptions } from "./shared.js";
+import { UpdateActivationTimeoutError } from "./update-command-activation.js";
+import { runMutableUpdateRecovery } from "./update-command-mutable-signals.js";
 import { UpdateCommandRecoveryPendingError } from "./update-command-recovery-error.js";
 import {
   createUpdateCommandFailureResult,
@@ -92,8 +96,21 @@ export async function withUpdateCommandRecoveryUnwind(
     ) {
       throw await settlePending(error);
     }
+    // A forward deadline before activation leaves this live owner responsible
+    // for the failed receipt. Lost custody and activated state stay pending.
+    let preparationTimeout = false;
+    if (error instanceof UpdateActivationTimeoutError && !recoveryState.ledgerHandoffOwned) {
+      try {
+        const current = getUpdateRun(run.runId, run);
+        preparationTimeout =
+          current?.status === "running" &&
+          ["requested", "staging", "validating"].includes(current.phase);
+      } catch (cause) {
+        throw await settlePending(pendingFailure(cause, error));
+      }
+    }
     if (
-      error instanceof UpdateCommandRecoveryPendingError ||
+      (error instanceof UpdateCommandRecoveryPendingError && !preparationTimeout) ||
       error instanceof UpdateRecoveryRequiredError ||
       opts.recovery
     ) {
@@ -136,7 +153,7 @@ export async function withUpdateCommandRecoveryUnwind(
       }
     };
     try {
-      await admitRecovery();
+      await runMutableUpdateRecovery(admitRecovery);
     } catch (error) {
       const pending = pendingFailure(error, failure?.error ?? error);
       if (
@@ -154,14 +171,12 @@ export async function withUpdateCommandRecoveryUnwind(
             throw settlementFailure;
           }
           try {
-            await admitRecovery();
+            await runMutableUpdateRecovery(admitRecovery);
           } catch (cause) {
             throw pendingFailure(cause, original);
           }
-          const recorded = await prepareUnexpectedUpdateCommandFailure(
-            original,
-            opts,
-            onTerminalRecord,
+          const recorded = await runMutableUpdateRecovery(() =>
+            prepareUnexpectedUpdateCommandFailure(original, opts, onTerminalRecord),
           );
           if (recorded instanceof UpdateCommandPendingRecoveryFailure) {
             throw recorded;
@@ -173,12 +188,16 @@ export async function withUpdateCommandRecoveryUnwind(
     }
   }
   try {
-    await recoveryState.windowsTaskAutoStartRecovery?.restore();
-    await recoveryState.windowsTaskAutoStartRecovery?.complete();
+    await runMutableUpdateRecovery(async () => {
+      await recoveryState.windowsTaskAutoStartRecovery?.restore();
+      await recoveryState.windowsTaskAutoStartRecovery?.complete();
+    });
   } catch (restoreError) {
     let error = restoreError;
     try {
-      await recoveryState.windowsTaskAutoStartRecovery?.complete(false);
+      await runMutableUpdateRecovery(async () => {
+        await recoveryState.windowsTaskAutoStartRecovery?.complete(false);
+      });
     } catch (compensationError) {
       error = new AggregateError(
         [error, compensationError],
@@ -189,11 +208,18 @@ export async function withUpdateCommandRecoveryUnwind(
     failure = mergeWindowsTaskRecoveryFailure(failure, error);
   }
   if (failure) {
+    // Reported exits still unwind recovery above, but are not new update failures.
+    if (failure.error instanceof ExitError) {
+      throw failure.error;
+    }
     if (!recoveryState.ledgerHandoffOwned && !hasDeferredUpdateCommandTerminalResult(run)) {
       if (failure.error instanceof UpdateCommandFailure) {
         completeUpdateCommandRun(failure.error.result, run);
       } else {
-        failure.error = await prepareUnexpectedUpdateCommandFailure(failure.error, opts);
+        const original = failure.error;
+        failure.error = await runMutableUpdateRecovery(() =>
+          prepareUnexpectedUpdateCommandFailure(original, opts),
+        );
       }
     }
     throw failure.error;

@@ -9,12 +9,13 @@ import { withDeferredPluginDoctorMigrations } from "../../../plugins/doctor-cont
 import {
   createPluginCache,
   getPluginMetadataSnapshotCache,
-  MAX_CACHED_PLUGIN_METADATA_SNAPSHOTS,
   withPluginCache,
+  type PluginCache,
 } from "../../../plugins/plugin-cache.js";
 import {
   isPluginMetadataSnapshotCompatible,
   loadPluginMetadataSnapshot,
+  MAX_CACHED_PLUGIN_METADATA_SNAPSHOTS,
   rebasePluginMetadataSnapshotManifestRegistry,
   type PluginMetadataSnapshot,
 } from "../../../plugins/plugin-metadata-snapshot.js";
@@ -24,7 +25,7 @@ export type DoctorPluginMetadataSnapshotState = {
   inventoryChanged?: boolean;
 };
 
-type DoctorPluginMetadataSnapshotScope = {
+type DoctorPluginMetadataSnapshotScope = AsyncDisposable & {
   run: PluginMetadataSnapshotScopeRunner;
   invalidate: () => void;
 };
@@ -64,7 +65,13 @@ export function createDoctorPluginMetadataSnapshotScope(params: {
   const env = params.env ?? process.env;
   const snapshotsByWorkspace = new Map<string | undefined, PluginMetadataSnapshot>();
   let currentBaseSnapshot: PluginMetadataSnapshot | undefined;
-  let cache = createPluginCache();
+  const ownedCaches = new Set<PluginCache>();
+  const createOwnedCache = () => {
+    const cache = createPluginCache();
+    ownedCaches.add(cache);
+    return cache;
+  };
+  let cache = createOwnedCache();
 
   const refreshBaseSnapshot = () => {
     const nextBaseSnapshot = params.getBaseSnapshot?.();
@@ -74,7 +81,7 @@ export function createDoctorPluginMetadataSnapshotScope(params: {
     currentBaseSnapshot = nextBaseSnapshot;
     cache = nextBaseSnapshot
       ? getPluginMetadataSnapshotCache(nextBaseSnapshot)
-      : createPluginCache();
+      : createOwnedCache();
     snapshotsByWorkspace.clear();
     if (nextBaseSnapshot && nextBaseSnapshot.pluginIds === undefined) {
       snapshotsByWorkspace.set(nextBaseSnapshot.workspaceDir, nextBaseSnapshot);
@@ -130,13 +137,18 @@ export function createDoctorPluginMetadataSnapshotScope(params: {
   };
 
   return {
+    async [Symbol.asyncDispose]() {
+      // Borrowed snapshots retain their caller's lifetime; only retire our private inventories.
+      await Promise.all([...ownedCaches].map((owned) => owned[Symbol.asyncDispose]()));
+      ownedCaches.clear();
+    },
     run,
     invalidate: () => {
       // Inventory repairs invalidate every derived workspace generation even
       // when updater preflight intentionally left the base snapshot absent.
       currentBaseSnapshot = undefined;
       snapshotsByWorkspace.clear();
-      cache = createPluginCache();
+      cache = createOwnedCache();
     },
   };
 }

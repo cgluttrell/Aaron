@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { requireNativeDatabaseFile } from "../infra/database-engine/physical-facts.js";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
+import { isPostgresSqlConnection } from "../infra/sql-connection.js";
 import { recordLegacyMigrationReceipt } from "../infra/state-migrations.receipts.js";
 import { normalizeAgentId } from "../routing/session-key.js";
+import { sessionChanges } from "../sessions/session-row-changes.js";
 import { isReservedSystemAgentId } from "../system-agent/agent-id.js";
 import {
   AGENT_DELETION_RECOVERY_SOURCE_KEY as SOURCE_KEY,
@@ -14,6 +17,7 @@ import {
   type RecoveryReport,
   type AgentDeletionRecoveryHoldPredicate,
 } from "./agent-deletion-journal-recovery.kernel.js";
+import { invalidateAgentDeletionDiscovery } from "./agent-deletion-journal-status.js";
 import type { HeldAgentDatabase } from "./agent-deletion-journal.types.js";
 import { createOpenClawAgentDatabasePathMatcher } from "./openclaw-agent-db.paths.js";
 import {
@@ -49,11 +53,15 @@ export function reconstructAgentDeletionJournal(
   held: readonly HeldAgentDatabase[],
   now = Date.now(),
 ): HeldAgentDatabase[] {
+  const db = database.db;
+  if (isPostgresSqlConnection(db)) {
+    requireNativeDatabaseFile("postgres", "repair");
+  }
   if (!database.db.isTransaction) {
     throw new Error("Agent deletion journal reconstruction requires a shared-state transaction.");
   }
   const previous = readReport(database);
-  if (!reconstructAgentDeletionJournalSchema(database.db, database.path)) {
+  if (!reconstructAgentDeletionJournalSchema(db, database.path)) {
     return decodeHolds(database, previous?.held ?? []);
   }
   // Losing the table later cannot upgrade an existing quarantine hold's provenance.
@@ -130,6 +138,8 @@ export function recordAgentDeletionRecoveryHolds(
     reportJson: JSON.stringify(report),
     upsert: true,
   });
+  invalidateAgentDeletionDiscovery(database.db);
+  sessionChanges.emit({ all: true, scope: "stores" }, database.db);
   return decodeHolds(database, report.held);
 }
 
@@ -167,6 +177,8 @@ export function resolveAgentDeletionRecoveryHolds(
         .set({ report_json: JSON.stringify({ ...report, held, missingJournal }) })
         .where("source_key", "=", SOURCE_KEY),
     );
+    invalidateAgentDeletionDiscovery(database.db);
+    sessionChanges.emit({ all: true, scope: "stores" }, database.db);
   }
   return removed;
 }

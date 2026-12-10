@@ -15,7 +15,6 @@ import { readPackageVersionIfPresent } from "./package-update-integrity.js";
 import type { PackageUpdateStepRunner } from "./package-update-lifecycle.js";
 import {
   prepareStagedPackageInstall,
-  discardPackageUpdateStage,
   runPackageUpdateLifecycle,
   verifyUnchangedPackageUpdateRecovery,
 } from "./package-update-lifecycle.js";
@@ -27,6 +26,8 @@ import {
   validatePnpmIsolatedUpdate,
 } from "./package-update-manager-preflight.js";
 import { prepareNpmGitSourceInstallSpec } from "./package-update-npm-pack.js";
+import { PACKAGE_REFUSAL_CODES, type PackageRefusalCode } from "./package-update-refusal.js";
+import { discardPackageUpdateStage } from "./package-update-stage-cleanup.js";
 import {
   PackageUpdateActivationError,
   type PackageActivationOptions,
@@ -64,7 +65,7 @@ import {
 
 type PackageUpdateStepsResult = {
   localOverrides?: LocalPackageOverridesResult;
-  reason?: "already-current" | typeof UPDATE_GLOBAL_PERMISSION_REASON;
+  reason?: "already-current" | typeof UPDATE_GLOBAL_PERMISSION_REASON | PackageRefusalCode;
   steps: UpdateStepResult[];
   activePackageRoot: string | null;
   afterVersion: string | null;
@@ -127,12 +128,12 @@ export async function runGlobalPackageUpdateSteps(params: {
       stage: stagedInstall,
       committed,
     });
-    if (cleanup.status === "failed") {
-      uncertainLifecycleStage = stagedInstall;
-      return cleanup.step;
-    }
-    if (cleanup.status === "advisory") {
-      steps.push(cleanup.step);
+    if (cleanup) {
+      if (!cleanup.advisory) {
+        uncertainLifecycleStage = stagedInstall;
+        return cleanup;
+      }
+      steps.push(cleanup);
     }
     stagedInstall = null;
     return null;
@@ -163,11 +164,9 @@ export async function runGlobalPackageUpdateSteps(params: {
       : await verifyUnchangedPackageUpdateRecovery(originalPackageRoot, initialRecovery);
     return {
       localOverrides,
-      ...(finalFailedStep.failureFacts?.some(
-        (fact) => fact.code === UPDATE_GLOBAL_PERMISSION_REASON,
-      )
-        ? { reason: UPDATE_GLOBAL_PERMISSION_REASON }
-        : {}),
+      reason: ([UPDATE_GLOBAL_PERMISSION_REASON, ...PACKAGE_REFUSAL_CODES] as const).find((code) =>
+        finalFailedStep.failureFacts?.some((fact) => fact.code === code),
+      ),
       steps: finalFailedSteps,
       activePackageRoot,
       afterVersion,
@@ -284,6 +283,7 @@ export async function runGlobalPackageUpdateSteps(params: {
       params.installTarget,
       params.packageName,
       nativeOptions,
+      params.env,
     );
     if (preparedInstall.failedStep) {
       return await packageUpdateFailure(preparedInstall.failedStep);
@@ -420,6 +420,7 @@ export async function runGlobalPackageUpdateSteps(params: {
         params.installTarget,
         params.packageName,
         nativeOptions,
+        params.env,
       );
       if (preparedFallbackInstall.failedStep) {
         steps.push(preparedFallbackInstall.failedStep);

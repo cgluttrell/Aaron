@@ -1,11 +1,6 @@
-import { runWithoutOwnedSessionTranscriptWrites } from "../../../config/sessions/transcript-write-context.js";
+import { runWithoutOwnedSessionTranscriptWrites } from "../../../config/sessions/transcript-write-context-store.js";
 import { hasSqliteWorkerOutcomeUnknown } from "../../../infra/sqlite-worker-contract.js";
 import {
-  isSystemEventStoreCurrent,
-  recordSystemEventStoreReplaced,
-} from "../../../infra/system-event-ownership.js";
-import {
-  isGatewayRestartDraining,
   runWithGatewayDetachedWorkAdmission,
   runWithGatewayDetachedWorkContinuation,
 } from "../../../process/gateway-work-admission.js";
@@ -24,7 +19,6 @@ import {
 import type {
   SubagentLifecycleAnnounceCleanupContext,
   SubagentLifecycleCleanupContext,
-  SubagentLifecycleOptions,
   SubagentLifecycleWakeContext,
 } from "./subagent-registry-lifecycle-context.js";
 import { commitSubagentLifecycleMutation } from "./subagent-registry-lifecycle-persistence.js";
@@ -37,8 +31,6 @@ import {
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 import { getSubagentRunRuntimeKey } from "./subagent-run-generation.js";
 
-const pendingStoreRetirements = new Map<object, Promise<void>>();
-
 export async function suspendPendingFinalDelivery(
   context: SubagentLifecycleCleanupContext & SubagentLifecycleWakeContext,
   args: {
@@ -48,7 +40,6 @@ export async function suspendPendingFinalDelivery(
     error?: string;
     enqueuedAt?: number;
     lastDropReason?: NonNullable<SubagentRunRecord["delivery"]>["lastDropReason"];
-    storeReplaced?: true;
   },
 ): Promise<void> {
   const params = context.options;
@@ -61,7 +52,6 @@ export async function suspendPendingFinalDelivery(
       suspendedReason: args.reason,
       lastDropReason: args.lastDropReason ?? currentEntry.delivery?.lastDropReason,
       enqueuedAt: args.enqueuedAt,
-      storeReplaced: args.storeReplaced,
     }))
   ) {
     throw new Error(`subagent completion owner changed before suspension: ${args.runId}`);
@@ -76,6 +66,7 @@ export async function suspendPendingFinalDelivery(
   }
   logAnnounceGiveUp(entry, args.reason);
   // Suspension settles this child for requester drain while cleanup stays incomplete.
+  context.resumeAncestorCleanup(entry);
   scheduleRequesterSettleWake(context, entry.runId, entry);
 }
 
@@ -98,8 +89,7 @@ export function isSubagentCompletionDeliveryAllowed(
       committedDeliveryOwner.requesterSettleWake?.rearmGeneration &&
     entry.requesterSettleWake?.batchRunIds?.toSorted().join("\0") ===
       committedDeliveryOwner.requesterSettleWake?.batchRunIds?.toSorted().join("\0");
-  const { requesterSessionKey, requesterStorePath, requesterAgentId } = entry;
-  const allowed =
+  return (
     !subagentRuns.isCompletionAuthorityRetired(entry) &&
     entry.suppressCompletionDelivery !== true &&
     !isDeliverySuspended(entry) &&
@@ -108,88 +98,8 @@ export function isSubagentCompletionDeliveryAllowed(
         committedDelivery?.status === "delivered" &&
         committedDelivery.generation === entry.delivery.generation &&
         committedDelivery.deliveredAt === entry.delivery.deliveredAt)) &&
-    context.isCleanupAttemptCurrent(entry, cleanupGeneration);
-  if (
-    !allowed ||
-    isSystemEventStoreCurrent(requesterSessionKey, requesterStorePath, requesterAgentId)
-  ) {
-    return allowed;
-  }
-  if (entry.expectsCompletionMessage === true) {
-    subagentRuns.retireCompletionAuthority(entry);
-  }
-  return false;
-}
-
-export function suspendReplacedStoreNotifications(
-  options: SubagentLifecycleOptions,
-): Promise<void> {
-  // Capture retirement before yielding: restoring the old selector cannot revive these notifications.
-  const pending = new Set<Promise<void>>();
-  const entries = [...options.runs.values()]
-    .filter((entry) => {
-      const work = pendingStoreRetirements.get(getSubagentRunRuntimeKey(entry));
-      if (!work) {
-        return true;
-      }
-      pending.add(work);
-      return false;
-    })
-    .filter((entry) => {
-      const { delivery, requesterSessionKey, requesterStorePath, requesterAgentId } = entry;
-      return (
-        delivery &&
-        ["pending", "in_progress"].includes(delivery.status) &&
-        delivery.deliveredAt === undefined &&
-        delivery.announcedAt === undefined &&
-        entry.execution.status === "terminal" &&
-        entry.execution.outcome !== undefined &&
-        entry.pauseReason !== "sessions_yield" &&
-        entry.expectsCompletionMessage === true &&
-        !isSystemEventStoreCurrent(requesterSessionKey, requesterStorePath, requesterAgentId)
-      );
-    })
-    .map((entry) => ({
-      entry,
-      deliveryGeneration: entry.delivery?.generation,
-    }));
-  if (!entries.length) {
-    return Promise.all(pending).then(() => {});
-  }
-  entries.forEach(({ entry }) => subagentRuns.retireCompletionAuthority(entry));
-  const work = runWithSubagentCleanupWorkAdmission(async () => {
-    for (const { entry, deliveryGeneration } of entries) {
-      let current = getCurrentSubagentRunOwner(options.runs, entry);
-      if (!current || current.delivery?.generation !== deliveryGeneration) {
-        continue;
-      }
-      if (
-        !(await blockSubagentCompletionDelivery({
-          subagent: current,
-          reason: "store replaced",
-          suspendedReason: "permanent_failure",
-          storeReplaced: true,
-        }))
-      ) {
-        continue;
-      }
-      current = getCurrentSubagentRunOwner(options.runs, entry);
-      if (!current || current.delivery?.generation !== deliveryGeneration) {
-        continue;
-      }
-      options.resumedRuns.delete(getSubagentRunRuntimeKey(entry));
-      recordSystemEventStoreReplaced();
-    }
-  }).finally(() => {
-    for (const { entry } of entries) {
-      pendingStoreRetirements.delete(getSubagentRunRuntimeKey(entry));
-    }
-  });
-  for (const { entry } of entries) {
-    pendingStoreRetirements.set(getSubagentRunRuntimeKey(entry), work);
-  }
-  pending.add(work);
-  return Promise.all(pending).then(() => {});
+    context.isCleanupAttemptCurrent(entry, cleanupGeneration)
+  );
 }
 
 const MAX_DETACHED_CLEANUP_RETRIES = 3;
@@ -229,15 +139,13 @@ export function scheduleResumeSubagentRun(
     return;
   }
   clearTimeout(context.scheduledResumeTimers.get(runtimeKey));
-  const currentOwner = () =>
-    context.scheduledResumeTimers.get(runtimeKey) === timer ? currentRun() : undefined;
   const timer = setTimeout(() => {
     const run =
       cleanupGeneration === undefined
         ? runWithGatewayDetachedWorkAdmission
         : runWithSubagentCleanupWorkAdmission;
     void run(async () => {
-      const current = currentOwner();
+      const current = currentRun();
       if (!current) {
         return;
       }
@@ -246,7 +154,7 @@ export function scheduleResumeSubagentRun(
           entry,
           stateContext,
           assertCurrent() {
-            if (!currentOwner()) {
+            if (!currentRun()) {
               throw new Error("Subagent cleanup resume owner changed.");
             }
           },
@@ -255,28 +163,15 @@ export function scheduleResumeSubagentRun(
           },
         });
       }
-      const resumedEntry = currentOwner();
-      if (resumedEntry) {
-        context.scheduledResumeTimers.delete(runtimeKey);
-        params.resumedRuns.delete(runtimeKey);
-        params.resumeSubagentRun(resumedEntry.runId);
+      if (context.scheduledResumeTimers.get(runtimeKey) !== timer || !currentRun()) {
+        return;
       }
+      context.scheduledResumeTimers.delete(runtimeKey);
+      params.resumedRuns.delete(runtimeKey);
+      params.resumeSubagentRun(current.runId);
     })
       .catch((err: unknown) => {
         params.warn("subagent delivery resume failed", { runId: entry.runId, error: err });
-        try {
-          if (isGatewayRestartDraining() && currentOwner()) {
-            scheduleResumeSubagentRun(
-              context,
-              entry,
-              Math.max(delayMs, 1_000),
-              cleanupGeneration,
-              stateContext,
-            );
-          }
-        } catch {
-          // A replaced state owner cannot retain this retry.
-        }
       })
       .finally(() => {
         if (context.scheduledResumeTimers.get(runtimeKey) === timer) {
@@ -285,7 +180,7 @@ export function scheduleResumeSubagentRun(
         }
       });
   }, delayMs);
-  timer.unref?.();
+  timer.unref();
   context.scheduledResumeTimers.set(runtimeKey, timer);
 }
 
@@ -293,7 +188,7 @@ export function runDetachedCleanupAttempt(
   context: SubagentLifecycleCleanupContext,
   entry: SubagentRunRecord,
   { cleanupGeneration, stateContext }: SubagentCleanupAttempt,
-  run: () => Promise<void>,
+  run: (releasePreparation: () => void) => Promise<void>,
 ): void {
   const params = context.options;
   const runId = entry.runId;
@@ -321,7 +216,7 @@ export function runDetachedCleanupAttempt(
   // Completion outlives the spawning attempt; inherited lock owners would
   // reject requester transcript writes after that attempt is disposed.
   runWithoutOwnedSessionTranscriptWrites(() => {
-    void runWithSubagentCleanupWorkAdmission(async () => {
+    const execute = async (releasePreparation: () => void) => {
       try {
         await commitSubagentLifecycleMutation(context, {
           entry,
@@ -336,10 +231,8 @@ export function runDetachedCleanupAttempt(
         });
         startCommitted = true;
         releaseReservation();
-        await run();
-        if (context.isCleanupGeneration(entry, cleanupGeneration)) {
-          context.cleanupFailureCounts.delete(identity);
-        }
+        await run(releasePreparation);
+        context.cleanupFailureCounts.delete(identity);
       } catch (err) {
         defaultRuntime.log(`[warn] subagent cleanup finalize failed (${runId}): ${String(err)}`);
         if (hasSqliteWorkerOutcomeUnknown(err)) {
@@ -377,14 +270,6 @@ export function runDetachedCleanupAttempt(
         } else {
           releaseReservation();
         }
-        try {
-          assertSubagentRegistryWriteSourceCurrent(stateContext);
-        } catch {
-          return;
-        }
-        if (!context.isCleanupGenerationCurrent(entry, cleanupGeneration)) {
-          return;
-        }
         const failureCount = context.incrementCleanupFailureCount(current);
         const requiredDeliveryPending =
           current.expectsCompletionMessage === true && current.delivery?.status === "pending";
@@ -408,7 +293,8 @@ export function runDetachedCleanupAttempt(
           );
         }
       }
-    })
+    };
+    void runWithSubagentCleanupWorkAdmission(() => context.runBackgroundWork(entry, execute))
       .catch((err: unknown) => {
         defaultRuntime.log(`[warn] subagent cleanup admission failed (${runId}): ${String(err)}`);
       })

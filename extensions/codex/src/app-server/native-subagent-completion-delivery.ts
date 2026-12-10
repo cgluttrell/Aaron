@@ -14,8 +14,6 @@ import { delayForAttempt } from "./native-subagent-retry.js";
 
 type CompletionDeliveryDependencies = {
   deliver: NativeSubagentMonitorRuntime["deliverAgentHarnessCompletion"];
-  retryDelaysMs?: readonly number[];
-  maxRetries?: number;
   children: ReadonlyMap<string, ChildState>;
   parents: ReadonlyMap<string, ParentState>;
   retiredParents: Pick<WeakSet<ParentState>, "has">;
@@ -29,35 +27,31 @@ type CompletionDeliveryDependencies = {
   releaseClientRetentionIfIdle: () => void;
 };
 
-const DEFAULT_COMPLETION_DELIVERY_RETRY_DELAYS_MS = [
-  5_000, 15_000, 30_000, 60_000, 120_000, 300_000,
-];
+const COMPLETION_DELIVERY_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000];
 const completionDeliveryOwners = new Map<string, ChildState>();
 
 export class CodexNativeSubagentCompletionDelivery {
-  private readonly retryDelaysMs: readonly number[];
-  private readonly maxRetries: number;
   private readonly attempts = new Map<ChildState, Promise<void>>();
 
-  constructor(private readonly dependencies: CompletionDeliveryDependencies) {
-    this.retryDelaysMs = dependencies.retryDelaysMs ?? DEFAULT_COMPLETION_DELIVERY_RETRY_DELAYS_MS;
-    this.maxRetries = dependencies.maxRetries ?? this.retryDelaysMs.length;
-  }
+  constructor(private readonly dependencies: CompletionDeliveryDependencies) {}
 
   deliverPending(state: ParentState, childState: ChildState): Promise<void> {
     const existing = this.attempts.get(childState);
     if (existing) {
       return existing;
     }
-    const attempt = this.deliverAttempt(state, childState);
+    // Publish the shared attempt before releasing a client can synchronously close it.
+    const attempt = Promise.resolve().then(() => this.deliverAttempt(state, childState));
     this.attempts.set(childState, attempt);
     const release = () => {
-      if (this.attempts.get(childState) === attempt) {
-        this.attempts.delete(childState);
-      }
+      this.attempts.delete(childState);
     };
     void attempt.then(release, release);
     return attempt;
+  }
+
+  async join(child: ChildState): Promise<void> {
+    await this.attempts.get(child);
   }
 
   private async deliverAttempt(state: ParentState, childState: ChildState): Promise<void> {
@@ -65,12 +59,16 @@ export class CodexNativeSubagentCompletionDelivery {
     if (!completion || !this.isCurrent(state, childState)) {
       return;
     }
-    if (childState.deliveringCompletion || childState.completionDeliveryTimer) {
+    if (childState.completionDeliveryTimer) {
       return;
     }
-    childState.deliveringCompletion = true;
     let deferredToForeground = false;
     try {
+      if (childState.cancellationRequested) {
+        // Stop settles owned processes before acknowledging cancellation or
+        // delivering a natural result that won the interruption race.
+        return;
+      }
       if (
         await this.dependencies.settleNestedCompletion(state, childState, () => {
           if (
@@ -145,13 +143,8 @@ export class CodexNativeSubagentCompletionDelivery {
         await this.abandon(state, childState);
         return;
       }
-      const recoveryPending = delivery.recoveryPending;
-      const error =
-        delivery.error ??
-        (recoveryPending
-          ? "requester recovery owns completion"
-          : "completion delivery did not produce a parent response");
-      await this.scheduleRetry(state, childState, error, !recoveryPending);
+      const error = delivery.error ?? "completion delivery did not produce a parent response";
+      await this.scheduleRetry(state, childState, error);
     } catch (error) {
       if (!this.isCurrent(state, childState)) {
         return;
@@ -173,7 +166,6 @@ export class CodexNativeSubagentCompletionDelivery {
         // pending unregister. Once attempted, sleeping retries retain only delivery authority.
         childState.completionCustody?.settleExecution();
       }
-      childState.deliveringCompletion = false;
     }
   }
 
@@ -220,7 +212,7 @@ export class CodexNativeSubagentCompletionDelivery {
         }
       }
       child.nativeCompletionDelivered = true;
-      if (child.pendingCompletion && !child.deliveringCompletion) {
+      if (child.pendingCompletion && !this.attempts.has(child)) {
         this.finish(deliveryParent, child);
       }
     }
@@ -276,7 +268,8 @@ export class CodexNativeSubagentCompletionDelivery {
         if (
           child.nativeCompletionDelivered ||
           !this.isCurrent(state, child) ||
-          !this.claim(state, child)
+          (child.completionCustody && !child.completionCustody.isCurrent()) ||
+          (child.deliveryOwnerKey && completionDeliveryOwners.get(child.deliveryOwnerKey) !== child)
         ) {
           throw new Error("Native completion retirement is no longer current.");
         }
@@ -308,7 +301,10 @@ export class CodexNativeSubagentCompletionDelivery {
     ) {
       return;
     }
-    if (chargeAttempt && childState.completionDeliveryAttempt >= this.maxRetries) {
+    if (
+      chargeAttempt &&
+      childState.completionDeliveryAttempt >= COMPLETION_DELIVERY_RETRY_DELAYS_MS.length
+    ) {
       embeddedAgentLog.warn("Native subagent completion retries exhausted", {
         childThreadId: childState.childThreadId,
         error,
@@ -317,7 +313,7 @@ export class CodexNativeSubagentCompletionDelivery {
       return;
     }
     const delayMs = delayForAttempt(
-      this.retryDelaysMs,
+      COMPLETION_DELIVERY_RETRY_DELAYS_MS,
       chargeAttempt ? childState.completionDeliveryAttempt++ : childState.completionDeliveryAttempt,
     );
     childState.completionDeliveryTimer = setTimeout(() => {

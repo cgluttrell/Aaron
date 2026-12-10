@@ -1,11 +1,15 @@
 import path from "node:path";
 import { toUSVString } from "node:util";
+import { isRecord, isStringArray } from "@openclaw/normalization-core/record-coerce";
 import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import type { BackupEngine } from "./database-engine/types.js";
 import { markPrivateDirectoryCreationRefused } from "./private-directory-creation.js";
+import type { SqlitePrivateSnapshotFamily } from "./sqlite-readonly-location.types.js";
 import type {
   SqliteReadOnlyOperationCommand,
   SqliteReadOnlyOperationResult,
 } from "./sqlite-readonly-operation-types.js";
+import { SqliteSnapshotCapacityError } from "./sqlite-snapshot-capacity-error.js";
 import { readDatabaseFileIdentity, type DatabaseFileIdentity } from "./sqlite-worker-identity.js";
 
 // Keep the one-shot execFile output limit when inspections use IPC.
@@ -13,8 +17,17 @@ export const SQLITE_READONLY_WORKER_MAX_BUFFER = 1024 * 1024;
 
 export type SqliteReadOnlyWorkerMode =
   | "sync"
+  | "backup-engine"
+  | "backup-engine-preserving"
+  | "state-sqlite-populated"
+  | "private-fork"
   | "content-version"
+  | "file-generation"
+  | "update-generation"
   | "async"
+  | "staged-sync"
+  | "staged-async"
+  | "metadata"
   | "consolidated"
   | "reclaim"
   | "auth-profile-rows"
@@ -33,25 +46,29 @@ export function isSqliteSnapshotStagingMode(mode: unknown): boolean {
 }
 
 export type SqliteReadOnlyWorkerResult =
+  | { ok: true; engine: BackupEngine }
+  | { ok: true; hasExistingData: boolean }
   | { ok: true; location: string }
   | { ok: true; contentVersion: string }
+  | { ok: true; generation: string }
   | { ok: true; warnings: string[] }
-  | { ok: false; message: string };
+  | { ok: false; message: string; errcode?: number };
 
 export class SqliteReadOnlyInspectionContentionError extends Error {}
-export class SqliteSnapshotAllocationRefusedError extends Error {}
 
 // Released updater parents require exactly { ok, message }. A negotiated worker
 // protocol can replace this owner-generated tag when those parents are retired.
 export const SQLITE_INSPECTION_CONTENTION_PREFIX = "Retryable SQLite inspection contention: ";
 export const SQLITE_SNAPSHOT_ALLOCATION_REFUSED_PREFIX =
   "SQLite snapshot directory creation refused: ";
+export const SQLITE_SNAPSHOT_CAPACITY_PREFIX = "SQLite snapshot capacity unavailable: ";
 
 export type SqliteAuthProfileRows = { store: unknown; state: unknown; cacheable: boolean };
 export type SqliteAuthProfileReadOptions = {
   mode: "auth-profile-rows";
   source: "canonical" | "snapshot";
   expectedIdentity: string;
+  expectedBirthtime?: string;
   artifactPreserving?: true;
   env: NodeJS.ProcessEnv;
   signal?: AbortSignal;
@@ -65,7 +82,22 @@ export type SqliteReadOnlyWorkerOptions =
   | SqliteAuthProfileReadOptions
   | SqliteReadOnlyOperationOptions
   | {
-      mode: Exclude<SqliteReadOnlyWorkerMode, "auth-profile-rows" | "operation">;
+      mode: "private-fork";
+      family: SqlitePrivateSnapshotFamily;
+      stagingRoot: string;
+      signal?: AbortSignal;
+    }
+  | {
+      mode: "staged-sync" | "staged-async";
+      stagingRoot: string;
+      signal?: AbortSignal;
+      expectedSourceIdentity?: DatabaseFileIdentity;
+    }
+  | {
+      mode: Exclude<
+        SqliteReadOnlyWorkerMode,
+        "auth-profile-rows" | "operation" | "private-fork" | "staged-sync" | "staged-async"
+      >;
       stagingRoot?: string;
       signal?: AbortSignal;
       expectedSourceIdentity?: DatabaseFileIdentity;
@@ -76,15 +108,16 @@ export function sqliteReadOnlyWorkerRequestArgs(
 ): string[] {
   const args = [options.mode, path.resolve(pathname)];
   const stagingRoot = options.stagingRoot && path.resolve(options.stagingRoot);
+  if (options.mode === "private-fork") {
+    return [...args, stagingRoot ?? "", JSON.stringify(options.family)];
+  }
   const expected =
     options.mode === "auth-profile-rows" || options.mode === "operation"
       ? undefined
       : options.expectedSourceIdentity;
   if (expected !== undefined) {
-    if (options.mode !== "sync") {
-      throw new Error(
-        "SQLite source identity is supported only for artifact-preserving sync copies",
-      );
+    if (options.mode !== "sync" && options.mode !== "staged-sync" && options.mode !== "metadata") {
+      throw new Error("SQLite source identity is supported only for sync or metadata snapshots");
     }
     args.push(stagingRoot ?? "", JSON.stringify(readDatabaseFileIdentity(expected)));
   } else if (stagingRoot) {
@@ -104,6 +137,8 @@ export type SqliteReadOnlyWorkerOutput =
     }
   | { kind: "launch-failed"; error: Error };
 export type SqliteReadOnlyWorkerValue =
+  | BackupEngine
+  | boolean
   | string
   | string[]
   | SqliteAuthProfileRows
@@ -114,20 +149,43 @@ export function isSqliteReadOnlyWorkerResult(value: unknown): value is SqliteRea
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return false;
   }
+  if (
+    "ok" in value &&
+    value.ok === false &&
+    "message" in value &&
+    typeof value.message === "string"
+  ) {
+    return (
+      Object.keys(value).length === 2 ||
+      (Object.keys(value).length === 3 &&
+        "errcode" in value &&
+        typeof value.errcode === "number" &&
+        Number.isInteger(value.errcode) &&
+        value.errcode >= 0 &&
+        value.errcode <= 0x7fff_ffff)
+    );
+  }
   if (Object.keys(value).length !== 2 || !("ok" in value)) {
     return false;
   }
   return (
+    (value.ok === true &&
+      "engine" in value &&
+      isRecord(value.engine) &&
+      (value.engine.engine === "sqlite" ||
+        (value.engine.engine === "postgres" &&
+          typeof value.engine.storeId === "string" &&
+          typeof value.engine.namespace === "string"))) ||
+    (value.ok === true &&
+      "hasExistingData" in value &&
+      typeof value.hasExistingData === "boolean") ||
     (value.ok === true && "location" in value && typeof value.location === "string") ||
     (value.ok === true &&
       "contentVersion" in value &&
       typeof value.contentVersion === "string" &&
       /^(?:[a-f0-9]{64})?$/.test(value.contentVersion)) ||
-    (value.ok === true &&
-      "warnings" in value &&
-      Array.isArray(value.warnings) &&
-      value.warnings.every((warning) => typeof warning === "string")) ||
-    (value.ok === false && "message" in value && typeof value.message === "string")
+    (value.ok === true && "generation" in value && typeof value.generation === "string") ||
+    (value.ok === true && "warnings" in value && isStringArray(value.warnings))
   );
 }
 
@@ -165,7 +223,25 @@ function parseSqliteReadOnlyWorkerResult(
 
 export function readSqliteReadOnlyWorkerValue(
   params: SqliteReadOnlyWorkerOutput,
-  mode: "sync" | "async" | "consolidated" | "content-version",
+  mode: "state-sqlite-populated",
+): boolean;
+export function readSqliteReadOnlyWorkerValue(
+  params: SqliteReadOnlyWorkerOutput,
+  mode: "backup-engine" | "backup-engine-preserving",
+): BackupEngine;
+export function readSqliteReadOnlyWorkerValue(
+  params: SqliteReadOnlyWorkerOutput,
+  mode:
+    | "sync"
+    | "private-fork"
+    | "async"
+    | "staged-sync"
+    | "staged-async"
+    | "metadata"
+    | "consolidated"
+    | "content-version"
+    | "file-generation"
+    | "update-generation",
 ): string;
 export function readSqliteReadOnlyWorkerValue(
   params: SqliteReadOnlyWorkerOutput,
@@ -192,12 +268,19 @@ export function readSqliteReadOnlyWorkerValue(
     throw error;
   }
   if (params.status !== 0 || params.failure || !result.ok) {
-    const contention = !result.ok && result.message.startsWith(SQLITE_INSPECTION_CONTENTION_PREFIX);
-    const message = !result.ok
-      ? contention
-        ? result.message.slice(SQLITE_INSPECTION_CONTENTION_PREFIX.length)
+    const capacity =
+      !result.ok &&
+      (params.status === 0 || params.status === 1) &&
+      result.message.startsWith(SQLITE_SNAPSHOT_CAPACITY_PREFIX);
+    const failureMessage = !result.ok
+      ? capacity
+        ? result.message.slice(SQLITE_SNAPSHOT_CAPACITY_PREFIX.length)
         : result.message
       : (params.failure ?? `exited with code ${params.status}`);
+    const contention = !result.ok && failureMessage.startsWith(SQLITE_INSPECTION_CONTENTION_PREFIX);
+    const message = contention
+      ? failureMessage.slice(SQLITE_INSPECTION_CONTENTION_PREFIX.length)
+      : failureMessage;
     const allocationRefused =
       params.failure === undefined &&
       !result.ok &&
@@ -208,26 +291,49 @@ export function readSqliteReadOnlyWorkerValue(
       params.stderr,
       { cause: params.cause },
     );
+    if (
+      !result.ok &&
+      result.errcode !== undefined &&
+      (mode === "backup-engine" ||
+        mode === "backup-engine-preserving" ||
+        mode === "state-sqlite-populated") &&
+      (params.status === 0 || params.status === 1)
+    ) {
+      Object.assign(error, { errcode: result.errcode });
+    }
+    if (capacity) {
+      throw new SqliteSnapshotCapacityError(error.message, { cause: params.cause });
+    }
     if (contention) {
       const failure = new SqliteReadOnlyInspectionContentionError(error.message);
       throw allocationRefused ? markPrivateDirectoryCreationRefused(failure) : failure;
-    }
-    if (allocationRefused) {
-      throw new SqliteSnapshotAllocationRefusedError(error.message);
     }
     throw error;
   }
   if (
     (mode === "sync" ||
+      mode === "private-fork" ||
       mode === "async" ||
+      mode === "staged-sync" ||
+      mode === "staged-async" ||
+      mode === "metadata" ||
       mode === "consolidated" ||
       isSqliteSnapshotStagingMode(mode)) &&
     "location" in result
   ) {
     return result.location;
   }
+  if ((mode === "backup-engine" || mode === "backup-engine-preserving") && "engine" in result) {
+    return result.engine;
+  }
+  if (mode === "state-sqlite-populated" && "hasExistingData" in result) {
+    return result.hasExistingData;
+  }
   if (mode === "content-version" && "contentVersion" in result) {
     return result.contentVersion;
+  }
+  if ((mode === "file-generation" || mode === "update-generation") && "generation" in result) {
+    return result.generation;
   }
   if (mode === "reclaim" && "warnings" in result) {
     return result.warnings;

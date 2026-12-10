@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { constants, promises as fs, type Stats } from "node:fs";
+import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { readFileHandleBounded } from "@openclaw/fs-safe/advanced";
 import { toErrorObject } from "@openclaw/normalization-core/error-coercion";
 import { decodeMountInfoPath } from "@openclaw/normalization-core/mountinfo-path";
 import { resolveStateDir } from "../config/paths.js";
 import { sha256Hex } from "../infra/crypto-digest.js";
-import { hasErrnoCode } from "../infra/errno.js";
+import { hasErrnoCode, isMissingPathError } from "../infra/errno.js";
 import { withFileLock } from "../infra/file-lock.js";
 import { canonicalPathFromExistingAncestor, findExistingAncestor } from "../infra/fs-safe.js";
 import { hasCommandProcessCleanupError } from "../process/exec-result.js";
@@ -48,7 +49,7 @@ type SystemdDefinitionMutation = {
   restoreAll: () => Promise<boolean>;
   remove: (file: string) => Promise<void>;
 };
-const identity = (stat: Stats, contents?: Buffer) =>
+const identity = (stat: BigIntStats, contents?: Buffer) =>
   [stat.dev, stat.ino, stat.uid, stat.gid, stat.mode, contents && sha256Hex(contents)].join(":");
 
 function resolveMutationTargets(
@@ -66,7 +67,7 @@ function resolveMutationTargets(
 
 async function readStableFile(
   file: string,
-  stat: Stats,
+  stat: BigIntStats,
   requireReplacement: boolean,
 ): Promise<{ contents: Buffer } | { sealed: true }> {
   const handle = await fs.open(
@@ -74,7 +75,7 @@ async function readStableFile(
     constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0),
   );
   try {
-    const opened = await handle.stat();
+    const opened = await handle.stat({ bigint: true });
     if (!opened.isFile() || identity(opened) !== identity(stat)) {
       throw new Error("changed artifact");
     }
@@ -97,10 +98,27 @@ async function readStableFile(
         return { sealed: true };
       }
     }
-    return { contents: await handle.readFile() };
+    return { contents: await readFileHandleBounded(handle, Infinity) };
   } finally {
     await handle.close();
   }
+}
+
+// systemd reports a unit's own drop-ins only after its fragment exists. Fingerprint
+// operator drop-ins already waiting beside a first publication so their discovery
+// is not mistaken for a concurrent edit; anything appearing later still changes it.
+async function readWaitingUnitDropIns(unit: string): Promise<string[]> {
+  const directory = `${unit}.d`;
+  const names = await fs.readdir(directory).catch((error: unknown) => {
+    if (isMissingPathError(error)) {
+      return [];
+    }
+    throw error;
+  });
+  return names
+    .filter((name) => name.endsWith(".conf") && !name.startsWith("."))
+    .toSorted()
+    .map((name) => path.join(directory, name));
 }
 
 async function inspect(
@@ -117,7 +135,7 @@ async function inspect(
   let repairStateDirectory = false;
   const result = (capability: ServiceDefinitionMutationCapability) => ({
     capability:
-      capability.kind !== "writable" && capability.artifact === "service-file" && artifactPath
+      capability.kind !== "writable" && artifactPath
         ? { ...capability, path: artifactPath }
         : capability,
     snapshots,
@@ -134,7 +152,9 @@ async function inspect(
     });
     sourcePath = command?.sourcePath;
     const targets = new Set([unit, generated, `${unit}.bak`]);
-    const definitions = new Set(command?.definitionPaths ?? []);
+    const definitions = new Set(
+      command ? (command.definitionPaths ?? []) : await readWaitingUnitDropIns(unit),
+    );
     // Type-wide service.d defaults are shared read-only inputs. Selected fragments
     // and unit-specific overrides still require authority; never shadow a sealed unit.
     shared = new Set(
@@ -163,7 +183,7 @@ async function inspect(
       const inspected =
         directory && !required ? ((await findExistingAncestor(file)) ?? file) : file;
       artifactPath = inspected;
-      const stat = await fs.lstat(inspected).catch((error: unknown) => {
+      const stat = await fs.lstat(inspected, { bigint: true }).catch((error: unknown) => {
         if (required || !hasErrnoCode(error, "ENOENT")) {
           throw error;
         }
@@ -176,8 +196,9 @@ async function inspect(
       if (!directory && stat.isSymbolicLink()) {
         return result({ kind: "unknown", reason: "symlink", artifact });
       }
-      const actual = directory && stat.isSymbolicLink() ? await fs.stat(inspected) : stat;
-      if (!shared.has(file) && actual.uid !== process.geteuid?.()) {
+      const actual =
+        directory && stat.isSymbolicLink() ? await fs.stat(inspected, { bigint: true }) : stat;
+      if (!shared.has(file) && actual.uid !== BigInt(process.geteuid?.() ?? -1)) {
         return result({ kind: "sealed", reason: "foreign-owner", artifact });
       }
       if (directory && !actual.isDirectory()) {
@@ -192,7 +213,7 @@ async function inspect(
         file === path.dirname(generated) &&
         inspected === file &&
         !stat.isSymbolicLink();
-      const requiresRegeneration = Boolean(actual.mode & 0o022);
+      const requiresRegeneration = Boolean(actual.mode & 0o022n);
       if (requiresRegeneration && !repairableGeneratedFile && !repairableStateDirectory) {
         return result({ kind: "unknown", reason: "unsafe-permissions", artifact });
       }
@@ -211,7 +232,7 @@ async function inspect(
       if (targets.has(file)) {
         snapshots.set(file, {
           contents,
-          mode: stat.mode & 0o777,
+          mode: Number(stat.mode & 0o777n),
           ...(requiresRegeneration ? { requiresRegeneration: true } : {}),
         });
       }
@@ -404,7 +425,6 @@ export async function withSystemdDefinitionMutation<T>(
       }
       try {
         await assertNoSystemGatewayOwnership(env, remainingTimeoutMs());
-        assertGatewayServiceUpdateCurrent();
         const result = await execSystemctlUser(
           env,
           ["daemon-reload"],
@@ -453,7 +473,7 @@ export async function withSystemdDefinitionMutation<T>(
         } finally {
           await temporaryHandle.close();
         }
-        const written = await fs.lstat(temporary);
+        const written = await fs.lstat(temporary, { bigint: true });
         if (file === unit || file === generated) {
           await options?.definitionTransaction?.filePrepared(file, temporary);
         }
@@ -474,8 +494,8 @@ export async function withSystemdDefinitionMutation<T>(
           const after = await readServiceFileState(file);
           if (
             !after ||
-            after.dev !== written.dev ||
-            after.ino !== written.ino ||
+            after.dev !== written.dev.toString() ||
+            after.ino !== written.ino.toString() ||
             after.sha256 !== sha256Hex(Buffer.from(contents)) ||
             after.mode !== mode
           ) {

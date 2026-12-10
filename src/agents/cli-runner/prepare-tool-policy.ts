@@ -1,9 +1,11 @@
 import type { ResolvedCliBackend } from "../cli-backends.js";
-import { resolveConversationCapabilityProfile } from "../conversation-capability-profile.js";
+import { hashCliSessionText } from "../cli-session.js";
+import { prepareConversationCapabilityProfile } from "../conversation-capability-profile.js";
 import { applyEmbeddedAttemptToolsAllow } from "../embedded-agent-runner/run/attempt-tool-construction-plan.js";
 import { resolveExecConfigState } from "../exec-defaults.js";
 import { resolveEffectiveToolFsWorkspaceOnly } from "../tool-fs-policy.js";
 import { expandToolGroups, normalizeToolPolicyName } from "../tool-policy.js";
+import { resolveToolSearchConfig } from "../tool-search-config.js";
 import type { RunCliAgentParams } from "./types.js";
 
 /**
@@ -14,7 +16,7 @@ import type { RunCliAgentParams } from "./types.js";
  * completion does not replace the native tool prefix of a running session. Operator-selected
  * backend tools stay on both turn kinds for the same reason.
  */
-export function resolveCliRuntimeToolPolicy(input: {
+export async function resolveCliRuntimeToolPolicy(input: {
   params: RunCliAgentParams;
   policySessionKey: string | undefined;
   policyAgentId: string;
@@ -23,14 +25,14 @@ export function resolveCliRuntimeToolPolicy(input: {
   canEnforceExactToolAvailability: boolean;
   projectNativeToolAuthority?: ResolvedCliBackend["projectNativeToolAuthority"];
   resolveManagedNativeTools?: ResolvedCliBackend["resolveManagedNativeTools"];
+  sideQuestionToolMode?: ResolvedCliBackend["sideQuestionToolMode"];
   isSideQuestion: boolean;
-  sideQuestionToolMode?: "disabled" | "native";
   skipsTurnPreparation: boolean;
-}): {
+}): Promise<{
   params: RunCliAgentParams;
   runtimeToolsAllowPolicy: string[] | undefined;
   managedNativeTools: readonly string[];
-} {
+}> {
   let { params } = input;
   let runtimeToolsAllowPolicy: string[] | undefined;
   let managedNativeTools: string[] = [];
@@ -81,19 +83,22 @@ export function resolveCliRuntimeToolPolicy(input: {
   const requesterPolicy =
     params.disableTools === true || params.trustedInternalHandoff
       ? undefined
-      : resolveConversationCapabilityProfile({
-          ...params,
-          agentId: input.policyAgentId,
-          sessionKey: input.policySessionKey,
-          sandboxSessionKey: requesterSessionKey,
-          preparedSessionEntry:
-            params.sessionEntry && requesterSessionKey
-              ? { sessionKey: requesterSessionKey, entry: params.sessionEntry }
-              : undefined,
-          modelProvider: params.modelProvider ?? params.provider,
-          modelId: params.model,
-        }).policy;
+      : (
+          await prepareConversationCapabilityProfile({
+            ...params,
+            agentId: input.policyAgentId,
+            sessionKey: input.policySessionKey,
+            sandboxSessionKey: requesterSessionKey,
+            preparedSessionEntry:
+              params.sessionEntry && requesterSessionKey
+                ? { sessionKey: requesterSessionKey, entry: params.sessionEntry }
+                : undefined,
+            modelProvider: params.modelProvider ?? params.provider,
+            modelId: params.model,
+          })
+        ).policy;
   const senderRestricted = requesterPolicy?.inheritedToolPolicySource === "sender";
+  const delegatedExecution = Boolean(requesterPolicy?.delegatedToolPolicy);
   // Internal controls and backend-enforced tool-free questions have no file authority.
   const workspaceOnly =
     params.controlOperation === undefined &&
@@ -117,6 +122,7 @@ export function resolveCliRuntimeToolPolicy(input: {
   if (
     (params.trustedInternalHandoff ||
       senderRestricted ||
+      delegatedExecution ||
       workspaceOnly ||
       ordinaryClaudeMediation) &&
     params.disableTools !== true
@@ -129,13 +135,16 @@ export function resolveCliRuntimeToolPolicy(input: {
       params.trustedInternalHandoff?.settleBatch !== undefined
     ) {
       throw new Error(
-        `CLI backend ${input.backendId} cannot enforce ${senderRestricted ? "conversation" : "completion"} tool policy`,
+        `CLI backend ${input.backendId} cannot enforce ${senderRestricted ? "conversation" : delegatedExecution ? "delegated execution" : params.trustedInternalHandoff ? "completion" : "workspace-only"} tool policy`,
       );
     }
     // Only uncapped ordinary and verified completion turns reach this list, so both kinds
-    // launch the same native surface. Restricted and workspace-only runs keep none.
+    // launch the same native surface. Restricted, delegated, and workspace-only runs keep none.
     managedNativeTools =
-      params.cliToolAvailability === undefined && !senderRestricted && !workspaceOnly
+      params.cliToolAvailability === undefined &&
+      !senderRestricted &&
+      !delegatedExecution &&
+      !workspaceOnly
         ? [
             ...(input.resolveManagedNativeTools?.({
               config: params.config,
@@ -144,15 +153,13 @@ export function resolveCliRuntimeToolPolicy(input: {
           ]
         : [];
     const exactWorkspaceTools =
-      !params.trustedInternalHandoff &&
-      workspaceOnly &&
-      params.cliToolAvailability &&
-      runtimeToolsAllowPolicy === undefined
+      workspaceOnly && params.cliToolAvailability && runtimeToolsAllowPolicy === undefined
         ? [
             ...params.cliToolAvailability.openClaw,
             ...(input.projectNativeToolAuthority?.(params.cliToolAvailability.native) ?? []),
           ]
         : undefined;
+    // Exact selections must bypass policy expansion (for example, write -> apply_patch).
     if (exactWorkspaceTools === undefined) {
       runtimeToolsAllowPolicy ??= senderRestricted
         ? (params.cliToolAvailability?.openClaw ?? ["*"])
@@ -215,4 +222,42 @@ export function keptManagedNativeTools(
   params: Pick<RunCliAgentParams, "cliToolAvailability">,
 ): string[] {
   return managedNativeTools.filter((name) => params.cliToolAvailability?.native.includes(name));
+}
+
+/** Discovery sees only the final MCP catalog and does not restore native execution tools. */
+export function withCliToolSearch(
+  params: RunCliAgentParams,
+  nativeToolSearch: string | undefined,
+): RunCliAgentParams {
+  const availability = params.cliToolAvailability;
+  if (
+    !nativeToolSearch ||
+    !availability ||
+    params.disableTools ||
+    availability.openClaw.length === 0 ||
+    !resolveToolSearchConfig(params.config).enabled
+  ) {
+    return params;
+  }
+  return {
+    ...params,
+    cliToolAvailability: { ...availability, discovery: [nativeToolSearch] },
+  };
+}
+
+/** Bind CLI session reuse to its stable native, discovery, and mediated tool catalog. */
+export function resolveCliToolAvailabilityHash(
+  baseHash: string | undefined,
+  availability: RunCliAgentParams["cliToolAvailability"],
+): string | undefined {
+  return availability
+    ? hashCliSessionText(
+        JSON.stringify([
+          baseHash ?? null,
+          availability.native.toSorted(),
+          availability.openClaw.toSorted(),
+          ...(availability.discovery ? [availability.discovery] : []),
+        ]),
+      )
+    : baseHash;
 }

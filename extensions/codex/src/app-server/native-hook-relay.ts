@@ -16,6 +16,7 @@ import {
 } from "openclaw/plugin-sdk/number-runtime";
 import { parseBooleanValue } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { escapeRegExp } from "openclaw/plugin-sdk/text-utility-runtime";
+import { racePromiseWithAbortSignal } from "openclaw/plugin-sdk/time-runtime";
 import type { PluginHookToolContext } from "openclaw/plugin-sdk/types";
 import type { CodexAppServerClient } from "./client.js";
 import { fingerprintCodexPolicy } from "./config-policy-json.js";
@@ -26,6 +27,11 @@ import { nativeHookRelayUnregisterQueue } from "./native-hook-relay-state.js";
 import type { CodexNativeModelInputTools } from "./native-model-input-tools.js";
 import type { CodexNativeProcessAuthority } from "./native-process-authority.js";
 import { codexNativeSubagentMonitorRuntime } from "./native-subagent-monitor.js";
+import {
+  CODEX_NATIVE_SUBAGENT_SUBMISSION_HOOK_TOOL,
+  readCodexNativeSubagentSubmissionAcknowledgement,
+  type CodexNativeSubagentSubmissionAcknowledgement,
+} from "./native-subagent-submission.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "./protocol.js";
 import { resolveCodexToolAbortTerminalReason } from "./tool-abort-terminal-reason.js";
 
@@ -43,8 +49,6 @@ const CODEX_NATIVE_HOOK_RELAY_MIN_TTL_MS = 30 * 60_000;
 export const CODEX_NATIVE_HOOK_RELAY_TTL_GRACE_MS = 5 * 60_000;
 const CODEX_NATIVE_HOOK_RELAY_COMMAND_MIN_PARENT_MARGIN_MS = 250;
 const CODEX_NATIVE_HOOK_RELAY_COMMAND_MAX_PARENT_MARGIN_MS = 1_000;
-// The relay starts a niced Node subprocess, so busy hosts can exceed the former
-// five-second relay timeout before policy and native admission work completes.
 const CODEX_NATIVE_HOOK_RELAY_DEFAULT_TIMEOUT_SEC = 10;
 const CODEX_NATIVE_HOOK_RELAY_UNREGISTER_GRACE_MS = 10_000;
 const CODEX_NATIVE_HOOK_RELAY_UNREGISTER_EXTRA_GRACE_MS = 5_000;
@@ -53,6 +57,14 @@ const CODEX_NATIVE_SPAWN_HOOK_NAMES: readonly string[] = ["spawn_agent", "Agent"
 
 const CODEX_HOOK_MATCHER_NAMES_BY_TOOL_ID: Readonly<Record<string, readonly string[]>> = {
   exec: ["Bash", "exec", "exec_command"],
+  process: ["process", "write_stdin"],
+  read: ["read", "Read", "read_file"],
+  write: ["write", "Write"],
+  edit: ["edit", "Edit"],
+  ls: ["ls", "list_dir"],
+  grep: ["grep", "Grep", "grep_files"],
+  find: ["find", "Glob"],
+  view_image: ["view_image"],
   apply_patch: ["apply_patch", "Write", "Edit"],
   spawn_agent: CODEX_NATIVE_SPAWN_HOOK_NAMES,
 };
@@ -159,24 +171,12 @@ export function emitCodexNativePreToolUseFailureDiagnostic(params: {
   });
 }
 
-/**
- * Operator kill-switch for the Codex native hook relay (fork patch, originally
- * 01c61e65de7, re-expressed for v2026.9.6 and v2026.9.8).
- *
- * Each relayed event spawns a full `openclaw` CLI plus an `openclaw-hooks` child
- * (~330 MB apiece), so an install with no tool-event hook consumers pays a large
- * per-tool-call cost for nothing (upstream openclaw/openclaw#91009). Unset keeps
- * the relay on; OPENCLAW_CODEX_NATIVE_HOOK_RELAY=0/false/no/off disables it. Four
- * call sites must all honor it (relay creation, the run-attempt config patch, the
- * side-question relay and the side-question config patch), or the relay stays live
- * on one path. Remove once openclaw/openclaw#121668 lands real plugin config.
- */
 export function isCodexNativeHookRelayDisabledByEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   return parseBooleanValue(env.OPENCLAW_CODEX_NATIVE_HOOK_RELAY) === false;
 }
 
-/** Registers an OpenClaw native hook relay for a Codex app-server turn. */
 export function createCodexNativeHookRelay(params: {
+  disabledByEnv?: boolean;
   options:
     | {
         enabled?: boolean;
@@ -220,11 +220,21 @@ export function createCodexNativeHookRelay(params: {
     onCleanupFailure(error: Error): void;
   };
   assertCurrent?: () => void;
+  assertCurrentAsync?: () => Promise<void>;
+  retainExecutionPolicy?: () => () => void;
   onPreToolUseFailure: (failure: CodexNativePreToolUseFailure) => void | Promise<void>;
+  onNativeSubagentSubmission?: (
+    receipt: CodexNativeSubagentSubmissionAcknowledgement,
+    assertCurrent: () => void,
+  ) => Promise<void>;
 }): CodexNativeHookRelay | undefined {
-  if (params.options?.enabled === false || isCodexNativeHookRelayDisabledByEnv()) {
+  if (
+    params.options?.enabled === false ||
+    (params.disabledByEnv ?? isCodexNativeHookRelayDisabledByEnv())
+  ) {
     return undefined;
   }
+  const onNativeSubagentSubmission = params.onNativeSubagentSubmission;
   const modelInputTools: CodexNativeModelInputTools = params.nativeModelAdmission?.tools ?? [
     "multi_agent_v1send_input",
   ];
@@ -244,6 +254,7 @@ export function createCodexNativeHookRelay(params: {
     pendingDirectChildAdmissions.clear();
   };
   let releaseProcessAdmission: (() => void) | undefined;
+  let releaseExecutionPolicy: (() => void) | undefined;
   let processAdmissionDisposed = false;
   let remoteCredential: ReturnType<typeof createCodexNativeHookRemoteCredential> | undefined;
   let remoteCleanup: Promise<void> | undefined;
@@ -278,12 +289,25 @@ export function createCodexNativeHookRelay(params: {
     }),
     signal: params.signal,
     runBeforeToolCall: params.hostCapabilities.runBeforeToolCall,
+    postToolUse: onNativeSubagentSubmission
+      ? {
+          toolNames: [CODEX_NATIVE_SUBAGENT_SUBMISSION_HOOK_TOOL],
+          observe: (invocation, assertCurrent) =>
+            onNativeSubagentSubmission(
+              readCodexNativeSubagentSubmissionAcknowledgement(invocation.rawPayload),
+              assertCurrent,
+            ),
+        }
+      : undefined,
     executionAdmission:
-      params.nativeProcessAuthority || params.nativeModelAdmission
+      params.nativeProcessAuthority ||
+      params.nativeModelAdmission ||
+      params.hostCapabilities.workspaceReadiness
         ? {
             toolNames: [
               ...(params.nativeProcessAuthority ? ["exec"] : []),
               ...(params.nativeModelAdmission ? modelInputTools : []),
+              ...(params.hostCapabilities.workspaceReadiness?.toolNames ?? []),
             ],
             admit: async (invocation, assertAdmissionCurrent, preparation) => {
               const payload = invocation.rawPayload;
@@ -300,7 +324,10 @@ export function createCodexNativeHookRelay(params: {
                       try {
                         params.hostCapabilities.assertNativeSubagentSpawnAllowed?.();
                       } catch (error) {
-                        return `${toErrorObject(error, "Native spawn participant selection failed").message} Use sessions_spawn with the requester's requester_profile.id as user.`;
+                        return toErrorObject(
+                          error,
+                          "Native spawn execution authority is no longer current",
+                        ).message;
                       }
                     }
                     return undefined;
@@ -334,6 +361,12 @@ export function createCodexNativeHookRelay(params: {
                 assertAdmissionCurrent();
                 return undefined;
               }
+              if (
+                !params.nativeProcessAuthority ||
+                !["Bash", "exec", "exec_command"].includes(invocation.toolName ?? "")
+              ) {
+                return undefined;
+              }
               const rootThreadId =
                 isJsonObject(payload) && typeof payload.session_id === "string"
                   ? payload.session_id.trim()
@@ -345,8 +378,8 @@ export function createCodexNativeHookRelay(params: {
                   "Codex native process admission requires exact thread, turn, and tool identities",
                 );
               }
-              params.nativeProcessAuthority!.owner.admit(
-                params.nativeProcessAuthority!.client(),
+              params.nativeProcessAuthority.owner.admit(
+                params.nativeProcessAuthority.client(),
                 { threadId, turnId: invocation.turnId, itemId: invocation.toolUseId },
                 assertAdmissionCurrent,
                 childThreadId ? rootThreadId : undefined,
@@ -360,6 +393,7 @@ export function createCodexNativeHookRelay(params: {
       params.hostCapabilities.assertActive();
       params.assertCurrent?.();
     },
+    assertActiveAsync: params.assertCurrentAsync,
     retention: {
       readClaim: readCodexNativeChildThreadId,
       // A child claim identifies the subject; successful parent finalization
@@ -387,22 +421,11 @@ export function createCodexNativeHookRelay(params: {
         }
         const admission = pending;
         admission.waiters++;
-        let onAbort: (() => void) | undefined;
-        const wait = new Promise<symbol>((resolve, reject) => {
-          void admission.promise.then(resolve, reject);
-          onAbort = () =>
-            reject(toErrorObject(signal?.reason, "native hook relay admission aborted"));
-          signal?.addEventListener("abort", onAbort, { once: true });
-          if (signal?.aborted) {
-            onAbort();
-          }
-        });
-        return wait
+        return racePromiseWithAbortSignal(admission.promise, signal, (aborted) =>
+          toErrorObject(aborted.reason, "native hook relay admission aborted"),
+        )
           .then((claim) => assertClaim(childThreadId, claim))
           .finally(() => {
-            if (onAbort) {
-              signal?.removeEventListener("abort", onAbort);
-            }
             // Duplicate callbacks share admission, but each owns its wait. A
             // disconnected last waiter releases capacity without revoking a child.
             admission.waiters--;
@@ -419,6 +442,7 @@ export function createCodexNativeHookRelay(params: {
         rejectPendingAdmissions("native hook relay registration closed");
         processAdmissionDisposed = true;
         releaseProcessAdmission?.();
+        releaseExecutionPolicy?.();
         if (remoteCredential) {
           remoteCleanup = remoteCredential
             .dispose()
@@ -433,14 +457,14 @@ export function createCodexNativeHookRelay(params: {
     },
     onPreToolUseFailure: params.onPreToolUseFailure,
     command: {
-      // Hook relay subprocesses are observational for most tool events; keep
-      // them lower priority so they do not compete with the active reply turn.
-      nice: 10,
-      timeoutMs: params.options?.gatewayTimeoutMs,
+      timeoutMs: params.hostCapabilities.workspaceReadiness
+        ? Math.max(params.options?.gatewayTimeoutMs ?? 0, params.attemptTimeoutMs)
+        : params.options?.gatewayTimeoutMs,
     },
   });
   if (!processAdmissionDisposed) {
     try {
+      releaseExecutionPolicy = params.retainExecutionPolicy?.();
       releaseProcessAdmission = params.nativeProcessAuthority?.owner.retainAdmission();
     } catch (error) {
       relay.unregister();
@@ -456,6 +480,7 @@ export function createCodexNativeHookRelay(params: {
         params.hostCapabilities.assertActive();
         params.assertCurrent?.();
       },
+      assertCurrentAsync: params.assertCurrentAsync,
     });
     if (processAdmissionDisposed) {
       void remoteCredential.dispose();
@@ -665,7 +690,7 @@ export function buildCodexNativeHookRelayDisabledConfig(): JsonObject {
 }
 
 function normalizeHookTimeoutSec(value: number | undefined): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
+  return value !== undefined && Number.isFinite(value) && value > 0
     ? Math.ceil(value)
     : CODEX_NATIVE_HOOK_RELAY_DEFAULT_TIMEOUT_SEC;
 }

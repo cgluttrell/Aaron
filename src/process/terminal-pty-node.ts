@@ -1,13 +1,13 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { toErrorObject } from "../infra/errors.js";
-import { resolveNodeRuntimeExecutable } from "../infra/node-runtime-executable.js";
+import { resolveNodeRuntimeExecutableAsync } from "../infra/node-runtime-executable.js";
 import { runtimeProcessEntrypoints } from "../infra/runtime-process-entrypoints.js";
 import { resolveRuntimeWorkerArgv, resolveRuntimeWorkerUrl } from "../infra/runtime-worker-url.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { killProcessTree, signalPtySessionTree } from "./kill-tree.js";
 import type { SpawnInitiation } from "./spawn-initiation.js";
-import { decodeTerminalPtyEvent, type TerminalPtyControl } from "./terminal-pty-protocol.js";
+import type { TerminalPtyControl, TerminalPtyEvent } from "./terminal-pty-protocol.js";
 import type { TerminalPtyHandle, TerminalPtySpawnParams } from "./terminal-pty.js";
 
 const STARTUP_TIMEOUT_MS = 10_000;
@@ -19,7 +19,7 @@ export async function spawnNodeTerminalPty(
   beforeSpawn?: () => void,
   initiateSpawn?: SpawnInitiation,
 ): Promise<TerminalPtyHandle> {
-  const node = resolveNodeRuntimeExecutable();
+  const node = await resolveNodeRuntimeExecutableAsync();
   if (!node) {
     throw new Error("A Node executable is required for terminals on Bun; add node to PATH.");
   }
@@ -120,12 +120,8 @@ export async function spawnNodeTerminalPty(
     ipcClosed = true;
     finish();
   });
-  child.on("message", (raw: unknown) => {
-    const message = decodeTerminalPtyEvent(raw);
-    if (!message) {
-      fail(new Error("Invalid terminal worker message"));
-      return;
-    }
+  // The version-matched PTY helper is the sole writer on this private IPC channel.
+  child.on("message", (message: TerminalPtyEvent) => {
     if (message.type === "boot" || message.type === "prepared") {
       try {
         beforeSpawn?.();

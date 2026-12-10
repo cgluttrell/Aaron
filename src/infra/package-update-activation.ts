@@ -113,8 +113,12 @@ function readPackageActivationContinuation(installKey: string, dryRun?: boolean)
     }
     return undefined;
   }
-  const record = openPackageActivationJournal(anchor).readForAdmission(installKey);
-  if (isPackageActivationComplete(anchor, record)) {
+  const journal = openPackageActivationSettlementJournal(anchor);
+  const record = journal.readForAdmission(installKey, dryRun);
+  if (
+    isPackageActivationComplete(anchor, record) ||
+    (dryRun && journal.isInstallationReplaced(record))
+  ) {
     return undefined;
   }
   if (
@@ -217,8 +221,8 @@ export async function preparePackageActivation(
     prepared.journal,
     assertOriginal,
     prepared.initial,
-    undefined,
     options.onWarning,
+    true,
   );
   return { ...prepared, ...owner };
 }
@@ -256,34 +260,61 @@ type PackageActivationSettlement = {
   warning?: string;
 };
 
+async function readPackageActivationSettlement(anchor: string, dryRun?: boolean) {
+  const linkedCompleted = fs.lstatSync(resolvePackageActivationJournalPath(anchor)).nlink > 1;
+  const journal = openPackageActivationSettlementJournal(anchor);
+  const admission = dryRun || linkedCompleted ? undefined : await journal.readForRecovery();
+  return { linkedCompleted, journal, admission, initial: admission?.record ?? journal.read() };
+}
+
+/** Discover repair custody through the same verified journal and lease inspection as settlement. */
+export async function readPackageActivationRepairLease(installKey: string) {
+  const anchor = resolvePackageActivationAnchor(installKey);
+  if (!fs.existsSync(resolvePackageActivationJournalPath(anchor))) {
+    return undefined;
+  }
+  const { initial } = await readPackageActivationSettlement(anchor);
+  return inspectPackageActivationLease(initial.descriptor.authority).current;
+}
+
 /** Explicit repair settles untouched preparation or obsolete custody, never pending restoration. */
 export async function settlePendingPackageActivation(
   installKey: string,
   onSettled?: (settlement: PackageActivationSettlement) => void,
   expectedCompleted?: PackageActivationRecord,
-  options?: { automatic?: boolean; dryRun?: boolean; operationId?: string },
+  options?: {
+    automatic?: boolean;
+    dryRun?: boolean;
+    operationId?: string;
+    /** Asserts an exclusive installation claim the caller already holds. */
+    owner?: () => void;
+  },
 ) {
   const anchor = resolvePackageActivationAnchor(installKey);
   if (!expectedCompleted && !fs.existsSync(resolvePackageActivationJournalPath(anchor))) {
     assertNoPendingPackageActivation(installKey);
     return undefined;
   }
-  const journal = openPackageActivationSettlementJournal(anchor);
-  const admission = options?.dryRun ? undefined : await journal.readForRecovery();
-  const initial = admission?.record ?? journal.read();
+  const { linkedCompleted, journal, admission, initial } = await readPackageActivationSettlement(
+    anchor,
+    options?.dryRun,
+  );
   if (options?.operationId) {
     assertPackageActivationOperation(initial, options.operationId);
   }
-  const identities = journal.inspectRemount(initial);
   const complete = isPackageActivationComplete(anchor, initial);
-  if (options?.operationId && !identities && !complete) {
+  const replacedInstallation = !complete && journal.isInstallationReplaced(initial);
+  const identities = journal.inspectRemount(initial);
+  if (options?.operationId && !identities && !complete && !replacedInstallation) {
     throw new Error("Separate-helper settlement requires a verified device remount.");
   }
   if (expectedCompleted && (!complete || !isDeepStrictEqual(initial, expectedCompleted))) {
     throw new Error("Completed package receipt changed; inspect recovery status before retrying.");
   }
-  if (initial.phase === "rollback-in-progress") {
-    throw new Error("Package restoration is unfinished; its rollback owner must finish recovery.");
+  if (initial.phase === "rollback-in-progress" && !replacedInstallation) {
+    throw new Error(
+      "Package restoration is unfinished; run openclaw update repair to finish recovery.",
+    );
   }
   const priorSettlement =
     initial.phase === "superseded" && initial.intent && "settled" in initial.intent
@@ -296,15 +327,23 @@ export async function settlePendingPackageActivation(
           reason: priorSettlement?.kind ?? "publication-retired",
           retained: `${anchor}.superseded-${initial.descriptor.operationId}`,
           detail: priorSettlement?.detail,
+          ...(linkedCompleted
+            ? {
+                warning:
+                  "Archived multiply linked completed package recovery evidence; active recovery still requires nlink=1.",
+              }
+            : {}),
         }
       : undefined;
-  if (options?.automatic && complete) {
+  if (options?.automatic && complete && (!linkedCompleted || options.dryRun)) {
     return options.dryRun ? receipt : undefined;
   }
   const originalAuthority = initial.descriptor.authority;
   const replacementIdentity = packageActivationIdentity(installKey, true);
   if (
     options?.automatic &&
+    !complete &&
+    !replacedInstallation &&
     ![initial.descriptor.previous.identity, initial.descriptor.candidate.identity].includes(
       replacementIdentity,
     )
@@ -323,14 +362,13 @@ export async function settlePendingPackageActivation(
     identities?.currentIdentity(initial.descriptor.candidate.identity) ??
     initial.descriptor.candidate.identity;
   const manualReplacement = ![previousIdentity, candidateIdentity].includes(replacementIdentity);
-  const reason =
-    identities && manualReplacement
-      ? "superseded-by-manual-install"
-      : leaseWasMissing
-        ? "recovery-lease-missing"
-        : leaseIdentityChanged
-          ? "recovery-lease-identity-changed"
-          : "superseded-by-manual-install";
+  const reason = manualReplacement
+    ? "superseded-by-manual-install"
+    : leaseWasMissing
+      ? "recovery-lease-missing"
+      : leaseIdentityChanged
+        ? "recovery-lease-identity-changed"
+        : "superseded-by-manual-install";
   const externalPublication =
     replacementIdentity === candidateIdentity &&
     (initial.phase === "prepared" ||
@@ -344,14 +382,16 @@ export async function settlePendingPackageActivation(
       initial.intent === null &&
       initial.publications.length === 0) ||
       initial.phase === "aborted");
-  const publicationNotStarted = !identities && !leaseIdentityChanged && unusedPreparation;
+  const publicationNotStarted = !leaseIdentityChanged && unusedPreparation;
   // Repair can verify an installed candidate or untouched preparation without
   // republishing files beneath a running Gateway, even when the lease is intact.
   if (
     options?.automatic &&
+    !complete &&
+    !replacedInstallation &&
     !leaseIdentityChanged &&
     !externalPublication &&
-    !publicationNotStarted
+    !unusedPreparation
   ) {
     return undefined;
   }
@@ -362,19 +402,23 @@ export async function settlePendingPackageActivation(
     !(
       leaseIdentityChanged &&
       (unusedPreparation ||
-        (initial.phase === "publication-complete" &&
-          replacementIdentity === initial.descriptor.previous.identity) ||
+        (!identities &&
+          initial.phase === "publication-complete" &&
+          replacementIdentity === previousIdentity) ||
         initial.phase === "superseded")
     ) &&
-    [initial.descriptor.previous.identity, initial.descriptor.candidate.identity].includes(
-      replacementIdentity,
-    )
+    [previousIdentity, candidateIdentity].includes(replacementIdentity)
   ) {
+    if (identities) {
+      throw new Error(
+        "Remounted previous package has unfinished publication; use the original recovery owner.",
+      );
+    }
     assertNoPendingPackageActivation(installKey);
     return undefined;
   }
   if (options?.dryRun) {
-    if (externalPublication) {
+    if (externalPublication || (identities && unusedPreparation)) {
       await verifyPackagePublicationSettlement(
         initial,
         () => journal.assertCurrent(initial),
@@ -400,18 +444,34 @@ export async function settlePendingPackageActivation(
         ? resolveManagedUpdateLeaseDatabasePath()
         : originalAuthority.databasePath,
     ));
-  return withUpdateCommandExecutor(
-    randomUUID(),
-    async (executor) => {
-      const fence = await executor.enter(installKey);
-      const assertCurrent = retainMutationAuthority(fence.assertCurrent);
+  // Repair's installation claim replaces cancelled custody, which refuses any
+  // fresh executor admission; settlement then runs under that claim instead.
+  const withSettlementOwner = <T>(
+    settle: (assertOwner: () => void) => Promise<T>,
+    executorOptions: Parameters<typeof withUpdateCommandExecutor>[2],
+  ) =>
+    options?.owner
+      ? settle(options.owner)
+      : withUpdateCommandExecutor(
+          randomUUID(),
+          async (executor) => await settle((await executor.enter(installKey)).assertCurrent),
+          executorOptions,
+        );
+  return withSettlementOwner(
+    async (assertOwner) => {
+      const assertCurrent = retainMutationAuthority(assertOwner);
       assertManagedUpdateLeaseDatabaseIdentity(currentDatabase);
-      admission!.admit(assertCurrent);
+      admission?.admit(assertCurrent);
       journal.assertCurrent(initial);
       let assertReplacement = () => {
         assertCurrent();
         if (packageActivationIdentity(installKey, true) !== replacementIdentity) {
           throw new Error("The installed package changed during recovery settlement.");
+        }
+        if (replacedInstallation && !journal.isInstallationReplaced(initial)) {
+          throw new Error(
+            "Recorded package publication is still installed; run openclaw update repair.",
+          );
         }
       };
       assertReplacement();
@@ -420,19 +480,16 @@ export async function settlePendingPackageActivation(
         // outcome. Archival then removes history from old readers' admission path.
         onSettled?.(settled);
         if (archive && settled.retained) {
-          settled.warning = archivePackageActivationCustody(
-            anchor,
-            journal,
-            journal.read(),
-            assertCurrent,
-          );
+          settled.warning =
+            archivePackageActivationCustody(anchor, journal, journal.read(), assertCurrent) ??
+            settled.warning;
         }
         return settled;
       };
       if (complete && receipt) {
         return finish(receipt);
       }
-      if (publicationNotStarted) {
+      if (publicationNotStarted && !identities) {
         const owner = createPublicationOwner(anchor, journal, assertReplacement, initial);
         if (initial.phase === "prepared") {
           try {
@@ -465,7 +522,7 @@ export async function settlePendingPackageActivation(
           replacementIdentity,
           settled: true,
         };
-      if (externalPublication) {
+      if (externalPublication || (identities && unusedPreparation)) {
         const verified = await verifyPackagePublicationSettlement(
           initial,
           assertCurrent,
@@ -479,7 +536,9 @@ export async function settlePendingPackageActivation(
         assertReplacement = verified.assertUnchanged;
         assertArchiveCurrent = verified.assertInstalledUnchanged;
         settlement = {
-          kind: "publication-settled-external-change",
+          kind: unusedPreparation
+            ? "publication-not-started"
+            : "publication-settled-external-change",
           replacementIdentity,
           settled: true,
           detail: receipt?.detail ?? verified.detail,
@@ -527,7 +586,12 @@ export async function settlePendingPackageActivation(
         assertArchiveCurrent,
         onSettled: () => onSettled?.(settled),
       });
-      return { ...settled, warning: result.archiveWarning };
+      return {
+        ...settled,
+        warning: replacedInstallation
+          ? `Stale package publication journal retired after an external installation replaced its package and launchers; recovery evidence retained at ${settled.retained}.${result.archiveWarning ? ` ${result.archiveWarning}` : ""}`
+          : result.archiveWarning,
+      };
     },
     { existingAuthority: { ...originalAuthority, ...currentDatabase } },
   );

@@ -6,7 +6,7 @@ import {
 import { resolveSessionConversationRef } from "../../channels/plugins/session-conversation.js";
 import { normalizeChatChannelId } from "../../channels/registry.js";
 import { parseSessionDeliveryRoute } from "../../sessions/session-key-utils.js";
-import { sanitizeAgentRunTerminalReplyText } from "../agent-run-terminal-reply.js";
+import { sanitizeAgentRunTerminalReply } from "../agent-run-terminal-reply.js";
 import { readLatestAssistantReply, type AgentWaitResult } from "../run-wait.js";
 import { jsonResult } from "./tool-results.js";
 
@@ -34,7 +34,7 @@ export function sendFailure(
   });
 }
 
-function sendReplyResult(
+export function sendReplyResult(
   receipt: { runId: string; sessionKey: string; watched?: boolean },
   result: { replyText?: string; replyTruncated?: true; sourceReplyDelivered?: boolean },
 ) {
@@ -76,30 +76,10 @@ export async function resolveSessionsSendReply(
     return { replyText };
   }
   const stored = await readLatestAssistantReply(params).catch(() => undefined);
-  const snapshot = stored === undefined ? undefined : sanitizeAgentRunTerminalReplyText(stored);
-  return snapshot && snapshot === replyText
+  const snapshot = stored === undefined ? undefined : sanitizeAgentRunTerminalReply(stored);
+  return snapshot?.disposition === "visible" && snapshot.text === replyText
     ? { replyText: stored }
     : { replyText, replyTruncated: true };
-}
-
-/** Settle a terminal inline wait: report its failure, or recover and return its reply. */
-export async function settleSessionsSendReply(
-  receipt: { runId: string; sessionKey: string; watched?: boolean },
-  result: AgentWaitResult & { replyText?: string },
-  read: Parameters<typeof readLatestAssistantReply>[0],
-) {
-  if (result.status === "timeout" || result.status === "error") {
-    const { runId, sessionKey, ...watchField } = receipt;
-    return jsonResult({
-      runId,
-      status: result.status,
-      error: result.error ?? (result.status === "timeout" ? "agent run timed out" : "agent error"),
-      sentBeforeError: true,
-      sessionKey,
-      ...watchField,
-    });
-  }
-  return sendReplyResult(receipt, { ...result, ...(await resolveSessionsSendReply(result, read)) });
 }
 
 export function resolveSessionDeliveryTargetFromKey(

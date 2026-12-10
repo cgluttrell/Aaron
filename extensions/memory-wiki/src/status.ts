@@ -8,18 +8,27 @@ import type { OpenClawConfig } from "../api.js";
 import { listMemoryWikiPagePaths } from "./bounded-walk.js";
 import { filterMemoryWikiBridgeArtifacts, resolveMemoryWikiVaultAgentId } from "./bridge.js";
 import type { ResolvedMemoryWikiConfig } from "./config.js";
-import { parseWikiMarkdown, WIKI_PAGE_GROUPS, type WikiPageKind } from "./markdown.js";
+import { parseWikiMarkdown } from "./markdown.js";
 import { probeObsidianCli } from "./obsidian.js";
+import { WIKI_PAGE_GROUPS, type WikiPageKind } from "./wiki-page-kinds.js";
+
+const STATUS_WARNING_FIXES = {
+  "vault-missing": "Run `openclaw wiki init` to create the vault layout.",
+  "obsidian-cli-missing": "Install the official Obsidian CLI or disable `obsidian.useOfficialCli`.",
+  "bridge-disabled":
+    "Enable `plugins.entries.memory-wiki.config.bridge.enabled` or switch vaultMode away from `bridge`.",
+  "bridge-artifacts-missing":
+    "Use a memory plugin that exports public artifacts, create/import memory artifacts first, or switch the wiki back to isolated mode.",
+  "unsafe-local-disabled":
+    "Enable `unsafeLocal.allowPrivateMemoryCoreAccess` or switch vaultMode away from `unsafe-local`.",
+  "unsafe-local-paths-missing":
+    "Add explicit `unsafeLocal.paths` entries before running unsafe-local imports.",
+  "unsafe-local-without-mode":
+    "Disable private memory-core access unless you explicitly want unsafe-local mode.",
+};
 
 type MemoryWikiStatusWarning = {
-  code:
-    | "vault-missing"
-    | "obsidian-cli-missing"
-    | "bridge-disabled"
-    | "bridge-artifacts-missing"
-    | "unsafe-local-disabled"
-    | "unsafe-local-paths-missing"
-    | "unsafe-local-without-mode";
+  code: keyof typeof STATUS_WARNING_FIXES;
   message: string;
 };
 
@@ -27,12 +36,9 @@ export type MemoryWikiStatus = Awaited<ReturnType<typeof resolveMemoryWikiStatus
 
 export type MemoryWikiDoctorReport = ReturnType<typeof buildMemoryWikiDoctorReport>;
 
-type ResolveMemoryWikiStatusDeps = {
+type MemoryWikiStatusOptions = {
   appConfig?: OpenClawConfig;
   callerAgentId?: string;
-  pathExists?: (inputPath: string) => Promise<boolean>;
-  listPublicArtifacts?: typeof listActiveMemoryPublicArtifacts;
-  resolveCommand?: (command: string) => Promise<string | null>;
 };
 
 function createEmptyVaultCounts() {
@@ -96,102 +102,68 @@ async function collectVaultCounts(vaultPath: string) {
   return { pageCounts, sourceCounts };
 }
 
-function buildWarnings(params: {
-  config: ResolvedMemoryWikiConfig;
-  bridgePublicArtifactCount: number | null;
-  vaultExists: boolean;
-  obsidianCommand: string | null;
-}): MemoryWikiStatusWarning[] {
-  const warnings: MemoryWikiStatusWarning[] = [];
-  if (!params.vaultExists) {
-    warnings.push({
-      code: "vault-missing",
-      message: "Wiki vault has not been initialized yet.",
-    });
-  }
-  if (
-    params.config.obsidian.enabled &&
-    params.config.obsidian.useOfficialCli &&
-    !params.obsidianCommand
-  ) {
-    warnings.push({
-      code: "obsidian-cli-missing",
-      message: "Obsidian CLI is enabled in config but `obsidian` is not available on PATH.",
-    });
-  }
-  if (params.config.vaultMode === "bridge" && !params.config.bridge.enabled) {
-    warnings.push({
-      code: "bridge-disabled",
-      message: "vaultMode is `bridge` but bridge.enabled is false.",
-    });
-  }
-  if (
-    params.config.vaultMode === "bridge" &&
-    params.config.bridge.enabled &&
-    params.config.bridge.readMemoryArtifacts &&
-    params.bridgePublicArtifactCount === 0
-  ) {
-    warnings.push({
-      code: "bridge-artifacts-missing",
-      message:
-        "Bridge mode is enabled but the active memory plugin is not exporting any public memory artifacts yet.",
-    });
-  }
-  if (
-    params.config.vaultMode === "unsafe-local" &&
-    !params.config.unsafeLocal.allowPrivateMemoryCoreAccess
-  ) {
-    warnings.push({
-      code: "unsafe-local-disabled",
-      message: "vaultMode is `unsafe-local` but private memory-core access is disabled.",
-    });
-  }
-  if (
-    params.config.vaultMode === "unsafe-local" &&
-    params.config.unsafeLocal.allowPrivateMemoryCoreAccess &&
-    params.config.unsafeLocal.paths.length === 0
-  ) {
-    warnings.push({
-      code: "unsafe-local-paths-missing",
-      message: "unsafe-local access is enabled but no private paths are configured.",
-    });
-  }
-  if (
-    params.config.vaultMode !== "unsafe-local" &&
-    params.config.unsafeLocal.allowPrivateMemoryCoreAccess
-  ) {
-    warnings.push({
-      code: "unsafe-local-without-mode",
-      message: "Private memory-core access is enabled outside unsafe-local mode.",
-    });
-  }
-  return warnings;
-}
-
 export async function resolveMemoryWikiStatus(
   config: ResolvedMemoryWikiConfig,
-  deps?: ResolveMemoryWikiStatusDeps,
+  options?: MemoryWikiStatusOptions,
 ) {
   const agentId = resolveMemoryWikiVaultAgentId(config);
-  const exists = deps?.pathExists ?? pathExists;
-  const vaultExists = await exists(config.vault.path);
+  const vaultExists = await pathExists(config.vault.path);
   const bridgePublicArtifactCount =
-    deps?.appConfig &&
+    options?.appConfig &&
     config.vaultMode === "bridge" &&
     config.bridge.enabled &&
     config.bridge.readMemoryArtifacts
       ? filterMemoryWikiBridgeArtifacts({
           config,
-          callerAgentId: deps.callerAgentId,
-          artifacts: await (deps.listPublicArtifacts ?? listActiveMemoryPublicArtifacts)({
-            cfg: deps.appConfig,
+          callerAgentId: options.callerAgentId,
+          artifacts: await listActiveMemoryPublicArtifacts({
+            cfg: options.appConfig,
           }),
         }).length
       : null;
-  const obsidianProbe = await probeObsidianCli({ resolveCommand: deps?.resolveCommand });
+  const obsidianProbe = await probeObsidianCli();
   const counts = vaultExists
     ? await collectVaultCounts(config.vault.path)
     : createEmptyVaultCounts();
+
+  const rules: Array<[boolean, MemoryWikiStatusWarning["code"], string]> = [
+    [!vaultExists, "vault-missing", "Wiki vault has not been initialized yet."],
+    [
+      config.obsidian.enabled && config.obsidian.useOfficialCli && !obsidianProbe.command,
+      "obsidian-cli-missing",
+      "Obsidian CLI is enabled in config but `obsidian` is not available on PATH.",
+    ],
+    [
+      config.vaultMode === "bridge" && !config.bridge.enabled,
+      "bridge-disabled",
+      "vaultMode is `bridge` but bridge.enabled is false.",
+    ],
+    [
+      config.vaultMode === "bridge" &&
+        config.bridge.enabled &&
+        config.bridge.readMemoryArtifacts &&
+        bridgePublicArtifactCount === 0,
+      "bridge-artifacts-missing",
+      "Bridge mode is enabled but the active memory plugin is not exporting any public memory artifacts yet.",
+    ],
+    [
+      config.vaultMode === "unsafe-local" && !config.unsafeLocal.allowPrivateMemoryCoreAccess,
+      "unsafe-local-disabled",
+      "vaultMode is `unsafe-local` but private memory-core access is disabled.",
+    ],
+    [
+      config.vaultMode === "unsafe-local" &&
+        config.unsafeLocal.allowPrivateMemoryCoreAccess &&
+        config.unsafeLocal.paths.length === 0,
+      "unsafe-local-paths-missing",
+      "unsafe-local access is enabled but no private paths are configured.",
+    ],
+    [
+      config.vaultMode !== "unsafe-local" && config.unsafeLocal.allowPrivateMemoryCoreAccess,
+      "unsafe-local-without-mode",
+      "Private memory-core access is enabled outside unsafe-local mode.",
+    ],
+  ];
 
   return {
     vaultScope: config.vault.scope,
@@ -214,32 +186,14 @@ export async function resolveMemoryWikiStatus(
     },
     pageCounts: counts.pageCounts,
     sourceCounts: counts.sourceCounts,
-    warnings: buildWarnings({
-      config,
-      bridgePublicArtifactCount,
-      vaultExists,
-      obsidianCommand: obsidianProbe.command,
-    }),
+    warnings: rules.flatMap(([matches, code, message]) => (matches ? [{ code, message }] : [])),
   };
 }
 
 export function buildMemoryWikiDoctorReport(status: MemoryWikiStatus) {
   const fixes = status.warnings.map((warning) => ({
     code: warning.code,
-    message:
-      warning.code === "vault-missing"
-        ? "Run `openclaw wiki init` to create the vault layout."
-        : warning.code === "obsidian-cli-missing"
-          ? "Install the official Obsidian CLI or disable `obsidian.useOfficialCli`."
-          : warning.code === "bridge-disabled"
-            ? "Enable `plugins.entries.memory-wiki.config.bridge.enabled` or switch vaultMode away from `bridge`."
-            : warning.code === "bridge-artifacts-missing"
-              ? "Use a memory plugin that exports public artifacts, create/import memory artifacts first, or switch the wiki back to isolated mode."
-              : warning.code === "unsafe-local-disabled"
-                ? "Enable `unsafeLocal.allowPrivateMemoryCoreAccess` or switch vaultMode away from `unsafe-local`."
-                : warning.code === "unsafe-local-paths-missing"
-                  ? "Add explicit `unsafeLocal.paths` entries before running unsafe-local imports."
-                  : "Disable private memory-core access unless you explicitly want unsafe-local mode.",
+    message: STATUS_WARNING_FIXES[warning.code],
   }));
   return {
     healthy: status.warnings.length === 0,
@@ -249,14 +203,17 @@ export function buildMemoryWikiDoctorReport(status: MemoryWikiStatus) {
   };
 }
 
-export function renderMemoryWikiStatus(status: MemoryWikiStatus): string {
+export function renderMemoryWikiStatus(
+  status: MemoryWikiStatus,
+  text: (value: string) => string = String,
+): string {
   const lines = [
-    `Wiki vault mode: ${status.vaultMode}`,
-    `Vault scope: ${status.vaultScope}${status.agentId ? ` (${status.agentId})` : ""}`,
-    `Vault: ${status.vaultExists ? "ready" : "missing"} (${status.vaultPath})`,
-    `Render mode: ${status.renderMode}`,
+    `Wiki vault mode: ${text(status.vaultMode)}`,
+    `Vault scope: ${text(status.vaultScope)}${status.agentId ? ` (${text(status.agentId)})` : ""}`,
+    `Vault: ${status.vaultExists ? "ready" : "missing"} (${text(status.vaultPath)})`,
+    `Render mode: ${text(status.renderMode)}`,
     `Obsidian CLI: ${status.obsidianCli.available ? "available" : "missing"}${status.obsidianCli.requested ? " (requested)" : ""}`,
-    `Bridge: ${status.bridge.enabled ? "enabled" : "disabled"}${typeof status.bridgePublicArtifactCount === "number" ? ` (${status.bridgePublicArtifactCount} exported artifact${status.bridgePublicArtifactCount === 1 ? "" : "s"})` : ""}`,
+    `Bridge: ${status.bridge.enabled ? "enabled" : "disabled"}${status.bridgePublicArtifactCount !== null ? ` (${status.bridgePublicArtifactCount} exported artifact${status.bridgePublicArtifactCount === 1 ? "" : "s"})` : ""}`,
     `Unsafe local: ${status.unsafeLocal.allowPrivateMemoryCoreAccess ? `enabled (${status.unsafeLocal.pathCount} paths)` : "disabled"}`,
     `Pages: ${status.pageCounts.source} sources, ${status.pageCounts.entity} entities, ${status.pageCounts.concept} concepts, ${status.pageCounts.synthesis} syntheses, ${status.pageCounts.report} reports`,
     `Source provenance: ${status.sourceCounts.native} native, ${status.sourceCounts.bridge} bridge, ${status.sourceCounts.bridgeEvents} bridge-events, ${status.sourceCounts.unsafeLocal} unsafe-local, ${status.sourceCounts.other} other`,
@@ -265,24 +222,27 @@ export function renderMemoryWikiStatus(status: MemoryWikiStatus): string {
   if (status.warnings.length > 0) {
     lines.push("", "Warnings:");
     for (const warning of status.warnings) {
-      lines.push(`- ${warning.message}`);
+      lines.push(`- ${text(warning.message)}`);
     }
   }
 
   return lines.join("\n");
 }
 
-export function renderMemoryWikiDoctor(report: MemoryWikiDoctorReport): string {
+export function renderMemoryWikiDoctor(
+  report: MemoryWikiDoctorReport,
+  text: (value: string) => string = String,
+): string {
   const lines = [
     report.healthy ? "Wiki doctor: healthy" : `Wiki doctor: ${report.warningCount} issue(s) found`,
     "",
-    renderMemoryWikiStatus(report.status),
+    renderMemoryWikiStatus(report.status, text),
   ];
 
   if (report.fixes.length > 0) {
     lines.push("", "Suggested fixes:");
     for (const fix of report.fixes) {
-      lines.push(`- ${fix.message}`);
+      lines.push(`- ${text(fix.message)}`);
     }
   }
 

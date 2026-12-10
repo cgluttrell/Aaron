@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs";
-import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 // Persists short-lived gateway restart intent for supervisor SIGTERM handoff.
 import { asPositiveSafeInteger } from "@openclaw/normalization-core/number-coercion";
@@ -40,6 +39,7 @@ import {
 } from "./restart-intent-payload.js";
 import type { GatewayRestartIntent } from "./restart-lifecycle.types.js";
 import { spawnPsSync } from "./spawn-ps.js";
+import type { EngineConnection } from "./sql-connection.js";
 import { extractSqliteTableSchema } from "./sqlite-schema-sql.js";
 import {
   createSqliteWorkerOperationAdmission,
@@ -218,6 +218,14 @@ function readLegacyGatewayRestartLockSync(env: NodeJS.ProcessEnv) {
 
 /** Called only for stopped native service state while physical cleanup exclusion is held. */
 function assertLegacyGatewayStoppedSync(env: NodeJS.ProcessEnv) {
+  // Doctor and embedded agents project this lock too. Killed, they leave it behind, and only a
+  // Gateway can serve; refusing here strands the stopped service an interrupted update must restart.
+  const { role, pid: ownerPid } =
+    readLockPayloadSync(resolveGatewayLockPaths(env).stateLockPath, true) ?? {};
+  const pid = asPositiveSafeInteger(ownerPid);
+  if (role !== undefined && role !== "gateway" && pid !== undefined && isPidDefinitelyDead(pid)) {
+    return;
+  }
   const legacy = readLegacyGatewayRestartLockSync(env);
   if (!legacy) {
     return;
@@ -350,7 +358,7 @@ export function writeGatewayServiceRestartIntentSync(opts: {
 
 function writeGatewayRestartIntentForTargetSync(
   opts: Omit<Parameters<typeof writeGatewayRestartIntentSync>[0], "targetPid">,
-  resolveTargetPid: (db: DatabaseSync) => number | undefined,
+  resolveTargetPid: (db: EngineConnection) => number | undefined,
   assertCurrent?: () => void,
 ): boolean {
   const env = opts.env ?? process.env;
@@ -462,11 +470,13 @@ export function prepareGatewayRestartIntentConsumption(
   env: NodeJS.ProcessEnv = process.env,
   now?: number,
   assertCurrent?: () => void,
+  signal?: AbortSignal,
 ): () => Promise<GatewayRestartIntent | null> {
   const source = prepareOpenClawStateReadSource({ path: resolveOpenClawStateSqlitePath(env), env });
   return async () => {
     const context = source.workerContext();
     const check = () => {
+      signal?.throwIfAborted();
       context.admission.assertCurrent();
       assertCurrent?.();
     };
@@ -478,6 +488,7 @@ export function prepareGatewayRestartIntentConsumption(
         (scope) => scope.execute({ type: "restartLifecycle.consumeIntent", input: undefined }),
         {
           existingOnly: true,
+          signal,
           assertCurrent: check,
           createAdmission: () => {
             admission = createSqliteWorkerOperationAdmission((_request, grant) => {

@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
+import { MISSION_CONTROL_REDACT_PATTERNS } from "./mission-control-transcript-redact-patterns.js";
+import { BASE_REDACT_PATTERNS, DEFAULT_REDACT_PATTERNS } from "./redact-patterns.js";
 import {
   redactLogRecordForTransport,
-  redactModelVisibleToolPayloadText,
-  redactModelVisibleToolPayloadTextWithConfig,
   redactSensitiveFieldValue,
   redactSensitiveText,
   redactToolPayloadText,
@@ -16,7 +16,7 @@ import {
 // 32,768-character slicing threshold byte-identical through each entry point.
 type Fixture = {
   samples: string[];
-  outputs: [string, string, string, string][];
+  outputs: [string, string, string][];
 };
 
 const fixture = JSON.parse(
@@ -40,11 +40,9 @@ it("fixture is present and bounded by the old slicing threshold", () => {
 it("redacts short texts byte-identically to the pre-fix implementation", () => {
   for (let index = 0; index < fixture.samples.length; index++) {
     const sample = restoreSchemes(fixture.samples[index]!);
-    const [sensitive, toolPayload, modelVisible, logRecord] =
-      fixture.outputs[index]!.map(restoreSchemes);
+    const [sensitive, toolPayload, logRecord] = fixture.outputs[index]!.map(restoreSchemes);
     expect(redactSensitiveText(sample, { mode: "tools" })).toBe(sensitive);
     expect(redactToolPayloadText(sample)).toBe(toolPayload);
-    expect(redactModelVisibleToolPayloadText(sample)).toBe(modelVisible);
     expect(JSON.stringify(redactLogRecordForTransport({ message: sample, level: "info" }))).toBe(
       logRecord,
     );
@@ -53,7 +51,8 @@ it("redacts short texts byte-identically to the pre-fix implementation", () => {
 
 it("preserves baseline bytes across secret families, near misses, and ordered compositions", () => {
   // Recorded from the untouched baseline named in the fixture, before prefilter changes.
-  // Hash the complete outputs together to keep the seven-mode corpus small without
+  // The retired model-visible output was removed after verifying the original hashes.
+  // Hash the remaining outputs together to keep the six-mode corpus small without
   // deriving expected values from the current implementation or storing masked duplicates.
   // JSON escapes keep synthetic PEM markers out of repository bytes; parsing restores them.
   const corpus = JSON.parse(
@@ -68,8 +67,33 @@ it("preserves baseline bytes across secret families, near misses, and ordered co
       redactSensitiveFieldValue("content", text, { mode: "tools" }),
       redactSensitiveFieldValue("token", text, { mode: "tools" }),
       redactToolPayloadTextWithConfig(text, {}),
-      redactModelVisibleToolPayloadTextWithConfig(text, {}),
     ];
     expect(createHash("sha256").update(JSON.stringify(outputs)).digest("hex"), name).toBe(sha256);
   }
+});
+
+it("appends MC gateway-log masking without changing existing credential-header bytes", () => {
+  const actor = `mcat4.00000000-0000-4000-8000-000000000000.${"X".repeat(43)}`;
+  const logFixtures: [input: string, masked: string][] = [
+    [`actor ${actor}`, "actor mcat4.…XXXX"], // T5774: bare actor-token log fixture.
+    [`x-mc-actor-token: ${actor}`, "x-mc-actor-token: ***"], // T5774: named header log fixture.
+    ["x-mc-actor-token: synthetic-opaque-header-value-1234567890", "x-mc-actor-token: ***"], // T5774: opaque header log fixture.
+    ["x-mc-actor-token=synthetic-opaque-header-value-1234567890", "x-mc-actor-token=***"], // T5774: equals-form header log fixture.
+    ["api-key: plainopaquevalue12345", "api-key: ***"], // T5774: preserve existing header masking.
+    ["apikey: plainopaquevalue12345", "apikey: ***"], // T5774: preserve existing header masking.
+    ["x-api-token: plainopaquevalue12345", "x-api-token: ***"], // T5774: preserve existing header masking.
+    ["x-access-token: plainopaquevalue12345", "x-access-token: ***"], // T5774: preserve existing header masking.
+  ];
+  for (const [input, masked] of logFixtures) {
+    expect(redactLogRecordForTransport({ message: input, level: "info" })).toEqual({
+      message: masked,
+      level: "info",
+    });
+  }
+  expect(DEFAULT_REDACT_PATTERNS.slice(-MISSION_CONTROL_REDACT_PATTERNS.length)).toEqual(
+    MISSION_CONTROL_REDACT_PATTERNS,
+  );
+  expect(DEFAULT_REDACT_PATTERNS.slice(0, BASE_REDACT_PATTERNS.length)).toEqual(
+    BASE_REDACT_PATTERNS,
+  ); // T5774: every original shared rule retains its position.
 });

@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage } from "node:http";
-import { Writable, type Duplex } from "node:stream";
+import type { Duplex } from "node:stream";
 import {
   createDeferred,
   createPermitPool,
@@ -21,7 +21,7 @@ import {
 import { createCodexInferenceContext } from "./inference-context.js";
 import {
   authorizationFailure,
-  CODEX_INFERENCE_TRANSPORT_FAILURE as FAILURE,
+  requestTooLargeFailure,
   createCodexInferenceDispatch,
   isTerminalResponse,
   readProxyBody,
@@ -31,9 +31,17 @@ import {
 import {
   OVERLOAD_BODY,
   OVERLOAD_HEADERS,
+  REQUEST_TIMEOUT_MS,
+  isCodexCatalogRequest,
   rejectBusyUpgrade,
+  rejectUnsupportedHttpOperation,
+  relayCodexCatalogRequest,
+  relayHttpResponse,
   relayHeaders,
+  logInferenceTransportFailure,
+  type CodexInferenceTransportStage,
 } from "./inference-proxy-http.js";
+import { CODEX_INFERENCE_TRANSPORT_FAILURE as FAILURE } from "./inference-transport.js";
 import {
   createUploadAdmission,
   MAX_BODY_BYTES,
@@ -47,7 +55,6 @@ const MAX_ERROR_BODY_BYTES = 1024 * 1024;
 const MAX_WEBSOCKETS = 64;
 // Preserve the former 64 WS + 16 HTTP envelope; uploads no longer own response slots.
 const MAX_RESIDENTS = MAX_WEBSOCKETS + MAX_UPLOADS;
-const REQUEST_TIMEOUT_MS = 30_000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const IDLE_WEBSOCKET_MS = 60_000;
 
@@ -59,9 +66,10 @@ type ResidentTicket = {
   retiring: boolean;
 };
 
-/** Private, fixed-destination relay. No upstream credentials or model content are retained. */
+/** Private, fixed-destination relay. Upstream credentials are never retained. */
 export async function createCodexInferenceProxy(params: {
   upstream: URL;
+  configurationIdentity?: string;
   assertCurrent: () => void;
   oauth?: CodexResponsesOAuth;
   preserveAzureUrlFeatures?: boolean;
@@ -210,10 +218,7 @@ export async function createCodexInferenceProxy(params: {
     for (const [key, value] of incoming.searchParams) {
       target.searchParams.append(key, value);
     }
-    return {
-      target,
-      path: incoming.pathname,
-    };
+    return { target, path: incoming.pathname, query: incoming.searchParams };
   };
   const { prepare, prepareHttp } = createCodexInferenceDispatch({
     context,
@@ -233,22 +238,33 @@ export async function createCodexInferenceProxy(params: {
     let resident: ReturnType<typeof reserveResident> = null;
     let upload: Awaited<ReturnType<typeof prepareHttp>> | undefined;
     let guarded: Awaited<ReturnType<typeof fetchWithSsrFGuard>> | undefined;
+    let stage: CodexInferenceTransportStage = "request";
     const abort = () => controller.abort();
     req.once("aborted", abort);
     res.once("close", abort);
     // A fresh request owns its admission, not the listener's closed startup lease.
     void runInDetachedAsyncContext(async () => {
       try {
-        const { target, path } = resolveTarget(req);
-        if (req.method !== "POST") {
-          throw new Error(FAILURE);
+        const { target, path, query } = resolveTarget(req);
+        // Discovery uses native account headers, but has no model execution or turn body.
+        // Keep it separate from inference admission and host-held OAuth funding.
+        const catalog = !params.oauth && isCodexCatalogRequest(req, path, query);
+        if (!catalog && req.method !== "POST") {
+          rejectUnsupportedHttpOperation(res);
+          return;
         }
+        stage = "admission";
         resident = reserveResident(socket, signal, deadlineAtMs);
         const admitted = resident && (await resident.ready);
         signal.throwIfAborted();
         assertCurrent();
         if (!admitted) {
           res.writeHead(503, OVERLOAD_HEADERS).end(OVERLOAD_BODY);
+          return;
+        }
+        if (catalog) {
+          stage = "upstream";
+          await relayCodexCatalogRequest(req, res, target, undefined, signal, assertCurrent);
           return;
         }
         releasePermit = await acquireUpload(signal, deadlineAtMs);
@@ -258,6 +274,7 @@ export async function createCodexInferenceProxy(params: {
           res.writeHead(503, OVERLOAD_HEADERS).end(OVERLOAD_BODY);
           return;
         }
+        stage = "prepare";
         upload = await prepareHttp(req, path, signal, releasePermit, Boolean(params.oauth));
         const preparedUpload = upload;
         let body = upload.body;
@@ -266,12 +283,12 @@ export async function createCodexInferenceProxy(params: {
             ...relayHeaders(req.headers),
             "content-length": String(upload.length),
           };
+          stage = "authorization";
           const auth = await params.oauth?.resolve(attempt === 1);
           const assertAuthorized = () => {
             preparedUpload.assertCurrent();
             auth?.assertCurrent();
           };
-          assertAuthorized();
           if (auth) {
             for (const key of [
               "authorization",
@@ -292,6 +309,7 @@ export async function createCodexInferenceProxy(params: {
             signal: upload.signal,
             duplex: "half",
           };
+          stage = "upstream";
           guarded = await fetchWithSsrFGuard({
             url: target.toString(),
             init,
@@ -318,21 +336,20 @@ export async function createCodexInferenceProxy(params: {
           throw new Error(FAILURE);
         }
         upload.assertCurrent();
-        // fetch decodes response content encodings. Never forward stale encoding/length headers.
-        const headers = Object.fromEntries(guarded.response.headers);
-        delete headers["content-encoding"];
-        res.writeHead(guarded.response.status, relayHeaders(headers));
-        if (!guarded.response.body) {
-          res.end();
-        } else {
-          await guarded.response.body.pipeTo(Writable.toWeb(res), { signal: upload.signal });
-        }
+        stage = "response";
+        await relayHttpResponse(guarded.response, res, upload.signal);
       } catch (error) {
         // Errors can contain headers, bodies, or the private URL: never log/reflect them.
+        const denied = authorizationFailure(error);
+        const tooLarge = requestTooLargeFailure(error);
+        if (!denied && !tooLarge) {
+          logInferenceTransportFailure(stage, error, res.headersSent);
+        }
         if (!res.headersSent && !res.destroyed) {
-          const denied = authorizationFailure(error);
           if (denied) {
             res.writeHead(403, { "content-type": "application/json" }).end(denied);
+          } else if (tooLarge) {
+            res.writeHead(400, { "content-type": "application/json" }).end(tooLarge);
           } else {
             res.writeHead(502, { "content-type": "text/plain" }).end(FAILURE);
           }
@@ -565,16 +582,12 @@ export async function createCodexInferenceProxy(params: {
               const forward = async (prepared: Awaited<ReturnType<typeof prepare>>) => {
                 let releaseUpload: (() => void) | null = null;
                 try {
-                  const requestSignal = AbortSignal.any([
-                    signal,
-                    ...(prepared.signal ? [prepared.signal] : []),
-                  ]);
                   releaseUpload = await acquireUpload(
-                    requestSignal,
+                    prepared.signal,
                     Date.now() + REQUEST_TIMEOUT_MS,
                     prepared.bytes.length,
                   );
-                  requestSignal.throwIfAborted();
+                  prepared.signal.throwIfAborted();
                   prepared.assertCurrent();
                   if (!releaseUpload) {
                     accepted.send(OVERLOAD_BODY, { binary: false }, close);
@@ -642,9 +655,9 @@ export async function createCodexInferenceProxy(params: {
                     await forward(frame);
                   } catch (error) {
                     prepared?.release();
-                    const denied = authorizationFailure(error);
-                    if (denied && accepted.readyState === WebSocket.OPEN) {
-                      accepted.send(denied, { binary: false }, close);
+                    const refused = authorizationFailure(error) ?? requestTooLargeFailure(error);
+                    if (refused && accepted.readyState === WebSocket.OPEN) {
+                      accepted.send(refused, { binary: false }, close);
                     } else {
                       close();
                     }
@@ -717,6 +730,7 @@ export async function createCodexInferenceProxy(params: {
     return {
       context,
       upstream: upstream.toString(),
+      configurationIdentity: params.configurationIdentity ?? upstream.toString(),
       baseUrl: "http://127.0.0.1:" + address.port + pathPrefix,
       assertCurrent,
       close,

@@ -12,6 +12,7 @@ import { getAgentToolExecutionLocation } from "../../agents/agent-tool-metadata.
 import { applyEmbeddedAttemptToolsAllow } from "../../agents/embedded-agent-runner/run/attempt-tool-construction-plan.js";
 import { createAgentHarnessToolSurfaceRuntimeCore } from "../../agents/harness/tool-surface-bridge.js";
 import { projectAgentToolDefinition } from "../../agents/prepared-tool-surface.js";
+import { buildRunGrantedToolDirectory } from "../../agents/tool-search.js";
 import type { AnyAgentTool } from "../../agents/tools/common.js";
 import { getPluginToolMeta, setPluginToolMeta } from "../../plugins/tool-metadata.js";
 import type { WorkerConnectionIdentity } from "./connection-identity.js";
@@ -30,6 +31,7 @@ export function createWorkerGatewayToolRuntime(params: {
   signal: AbortSignal;
   prepare(identity: WorkerConnectionIdentity): Promise<{
     tools: AnyAgentTool[];
+    additionalInheritedToolNames?: string[];
     policy: WorkerToolSurface["policy"];
     presentation: WorkerToolSurface["presentation"];
   }>;
@@ -46,6 +48,7 @@ export function createWorkerGatewayToolRuntime(params: {
   let modelTools: Awaited<ReturnType<WorkerGatewayToolRuntime["getPromptProjection"]>> | undefined;
   let issuedTools: Map<string, AnyAgentTool> | undefined;
   let preparedSurface: WorkerToolSurface | undefined;
+  let additionalInheritedToolNames: string[] = [];
   const calls = new Map<
     string,
     {
@@ -65,11 +68,15 @@ export function createWorkerGatewayToolRuntime(params: {
         throw new Error("Worker tools have not been prepared");
       }
       if (toolsAllow === undefined) {
-        return [...handles.values()].map((tool) => tool.name);
+        return Array.from(handles.values(), (tool) => tool.name);
       }
       const allowed = new Set(
         applyEmbeddedAttemptToolsAllow([...handles.values()], toolsAllow).map((tool) => tool.name),
       );
+      additionalInheritedToolNames = applyEmbeddedAttemptToolsAllow(
+        additionalInheritedToolNames.map((name) => ({ name })),
+        toolsAllow,
+      ).map((tool) => tool.name);
       for (const [id, tool] of handles) {
         if (!allowed.has(tool.name)) {
           handles.delete(id);
@@ -79,11 +86,15 @@ export function createWorkerGatewayToolRuntime(params: {
       modelTools = undefined;
       return [...allowed];
     },
+    getAdditionalInheritedToolNames() {
+      assertCurrent();
+      return additionalInheritedToolNames;
+    },
     async getSurface(identity) {
       assertCurrent();
       const surface = await (prepared ??= params
         .prepare(identity)
-        .then(({ tools, policy, presentation }) => {
+        .then(({ tools, policy, presentation, additionalInheritedToolNames: names = [] }) => {
           assertCurrent();
           const handles = new Map<string, AnyAgentTool>();
           const catalog = {
@@ -123,6 +134,7 @@ export function createWorkerGatewayToolRuntime(params: {
           }
           issuedTools = handles;
           preparedSurface = catalog;
+          additionalInheritedToolNames = names;
           return catalog;
         }));
       assertCurrent();
@@ -158,6 +170,10 @@ export function createWorkerGatewayToolRuntime(params: {
               parameters,
             })),
             toolSchemaDirectoryPrompt: projected.toolSchemaDirectoryPrompt,
+            // Render before cleanup disposes the catalog.
+            runGrantedToolDirectory: projected.toolSchemaDirectoryPrompt
+              ? buildRunGrantedToolDirectory(runtime.toolSearchCatalogRef)
+              : undefined,
           };
         } finally {
           runtime.cleanup();
@@ -227,14 +243,12 @@ export function createWorkerGatewayToolRuntime(params: {
           );
         } catch (error) {
           return workerSessionToolErrorResult(error);
-        } finally {
-          assertCurrent();
         }
       };
       const predecessor =
         tool.executionMode === "parallel"
           ? sequential
-          : Promise.allSettled([...calls.values()].map((call) => call.result));
+          : Promise.allSettled(Array.from(calls.values(), (call) => call.result));
       const result = predecessor.then(execute);
       if (tool.executionMode !== "parallel") {
         sequential = result.catch(() => undefined);
@@ -262,7 +276,7 @@ export function createWorkerGatewayToolRuntime(params: {
     },
     async close() {
       lifetime.abort(new Error("Worker tool surface closed"));
-      await Promise.allSettled([...calls.values()].map((call) => call.result));
+      await Promise.allSettled(Array.from(calls.values(), (call) => call.result));
     },
   };
 }

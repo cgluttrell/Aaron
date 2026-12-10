@@ -1,222 +1,228 @@
-/** Native task ownership: which input a background task holds, settles, or retires. */
-import type { CliBackendToolPermissionResult } from "openclaw/plugin-sdk/cli-backend";
-import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
-import { withinTest } from "openclaw/plugin-sdk/test-fixtures";
-import { describe, expect, it } from "vitest";
+import type { CliBackendMessageInjection } from "openclaw/plugin-sdk/cli-backend";
+import { afterEach, expect, it } from "vitest";
 import {
-  collect,
-  installClaudeCliRuntimeHarness,
+  collectClaudeCli as collect,
+  createCliTestHarness,
   resultDetail,
-} from "./cli-runtime.harness.test-support.js";
+} from "./cli-runtime.test-support.js";
 import { executeClaudeCli } from "./cli.runtime.js";
 
-const { createContext, createLiveSession } = installClaudeCliRuntimeHarness();
+const harness = createCliTestHarness();
+const createLiveSession = harness.liveSession.bind(harness);
+afterEach(() => harness.cleanup());
 
-describe("Claude native task ownership", () => {
-  it.each([
-    "background-success",
-    "background-agent-subagent-bash-completed",
-    "background-agent-subagent-bash-stopped",
-    "background-parent-stopped-child-completed",
-    "background-parent-stopped-child-stopped",
-    "background-agent-foreground-bash",
-    "background-agent-foreground-bash-run-ids",
-  ])("preserves parent result ownership and warm reuse for %s", async (scenario) => {
+it("keeps a held current-input answer when a prior task result arrives", async () => {
+  const fixture = String.raw`
+import { createInterface } from "node:readline";
+const send = (record) => process.stdout.write(JSON.stringify(record) + "\n");
+const lifecycle = (state, uuid) => send({ type: "command_lifecycle", state, command_uuid: uuid });
+const result = (answer, fields = {}) => send({
+  type: "result", subtype: "success", is_error: false, session_id: "fixture-session",
+  result: JSON.stringify({ answer }), num_turns: 1, stop_reason: "end_turn", ...fields,
+});
+let hooks, input = 0, rootUuid, injectedUuid;
+for await (const line of createInterface({ input: process.stdin })) {
+  const message = JSON.parse(line);
+  if (message.type === "control_request") {
+    hooks = message.request.hooks;
+    send({ type: "control_response", response: {
+      subtype: "success", request_id: message.request_id, response: {},
+    } });
+    send({ type: "system", subtype: "init", capabilities: ["msg_lifecycle_v1"] });
+  } else if (message.type === "user") {
+    input++;
+    lifecycle("started", message.uuid);
+    if (input === 1) {
+      send({ type: "system", subtype: "task_started", task_id: "prior-agent",
+        run_id: "prior-run-1", task_type: "local_agent", is_backgrounded: false });
+      send({ type: "system", subtype: "task_notification", task_id: "prior-agent", status: "completed" });
+      lifecycle("completed", message.uuid);
+      result("first");
+    } else {
+      if (input === 2) rootUuid = message.uuid;
+      else injectedUuid = message.uuid;
+      send({ type: "control_request", request_id: "prompt-" + input, request: {
+        subtype: "hook_callback", callback_id: hooks.UserPromptSubmit[0].hookCallbackIds[0],
+        input: { hook_event_name: "UserPromptSubmit", prompt: message.message.content },
+      } });
+    }
+  } else if (message.response.request_id === "prompt-2") {
+    send({ type: "system", subtype: "current_ready" });
+  } else {
+    result("current");
+    send({ type: "system", subtype: "task_started", task_id: "prior-agent",
+      run_id: "prior-run-2", task_type: "local_agent", is_backgrounded: true });
+    send({ type: "system", subtype: "background_tasks_changed",
+      tasks: [{ task_id: "prior-agent", task_type: "local_agent", run_id: "prior-run-2" }] });
+    send({ type: "system", subtype: "task_notification", task_id: "prior-agent",
+      run_id: "prior-run-2", status: "completed" });
+    result("prior task", { origin: { kind: "task-notification", runId: "prior-run-2" } });
+    lifecycle("completed", injectedUuid);
+    lifecycle("completed", rootUuid);
+  }
+}
+`;
+  const liveSession = createLiveSession();
+  const context = await harness.context(fixture, { liveSession, prompt: "first input" });
+  expect(resultDetail(await collect(context))).toMatchObject({ answer: "first" });
+  let injection: CliBackendMessageInjection | undefined;
+  const records: Record<string, unknown>[] = [];
+  for await (const record of executeClaudeCli({
+    ...context,
+    prompt: "current input",
+    useResume: true,
+    registerMessageInjection: (value) => {
+      injection = value;
+    },
+  })) {
+    records.push(record);
+    if (record.subtype === "current_ready") {
+      if (!injection) {
+        throw new Error("Expected native message injection");
+      }
+      expect(injection.isAvailable()).toBe(true);
+      await injection.queueMessage("current injected input", async (submit) => submit());
+    }
+  }
+  const results = records.filter((record) => record.type === "result");
+  expect(results).toHaveLength(2);
+  expect(results[0]).toMatchObject({ openclaw_interim_result: true });
+  expect(results[1]).not.toHaveProperty("openclaw_interim_result");
+  expect(resultDetail(records)).toMatchObject({ answer: "current" });
+  expect(liveSession.current()?.isIdle()).toBe(true);
+});
+
+it.each(["local_agent", "local_workflow"])(
+  "holds a nested %s answer until its parent-lane result",
+  async (childType) => {
+    // Claude Code non-interactive routing: a subagent's task notifies that subagent
+    // while it runs, and the parent stream only once it has ended.
+    const fixture = String.raw`
+import { createInterface } from "node:readline";
+const send = (record) => process.stdout.write(JSON.stringify(record) + "\n");
+const agent = (task_id, parent_task_id) => ({ task_id, run_id: task_id + "-run", task_type: parent_task_id ? process.env.CHILD_TASK_TYPE : "local_agent",
+  ...(parent_task_id ? { parent_task_id } : {}) });
+const tasks = (...list) => send({ type: "system", subtype: "background_tasks_changed", tasks: list });
+const started = (task) => send({ type: "system", subtype: "task_started", ...task, is_backgrounded: true,
+  spawn_depth: task.parent_task_id ? 2 : 1, tool_use_id: "tool-" + task.task_id });
+const notified = (task) => send({ type: "system", subtype: "task_notification", task_id: task.task_id,
+  run_id: task.run_id, status: "completed", output_file: "", summary: task.task_id });
+const receipt = (task) => send({ type: "user", isReplay: true, parent_tool_use_id: null, uuid: "receipt-" + task.task_id,
+  origin: { kind: "task-notification" }, message: { role: "user",
+    content: "<task-notification>\n<task-id>" + task.task_id + "</task-id>\n<status>completed</status>\n</task-notification>" } });
+const result = (answer, task) => send({ type: "result", subtype: "success", is_error: false, session_id: "fixture-session",
+  result: JSON.stringify({ answer, pid: process.pid }), num_turns: 1, stop_reason: "end_turn",
+  ...(task ? { origin: { kind: "task-notification", producer: "session-task", runId: task.run_id } } : {}) });
+let input = 0;
+for await (const line of createInterface({ input: process.stdin })) {
+  const message = JSON.parse(line);
+  if (message.type === "control_request") {
+    send({ type: "control_response", response: {
+      subtype: "success", request_id: message.request_id, response: {},
+    } });
+    send({ type: "system", subtype: "init", capabilities: ["msg_lifecycle_v1"] });
+    continue;
+  }
+  input++;
+  send({ type: "command_lifecycle", state: "started", command_uuid: message.uuid });
+  const outer = agent("outer-" + input);
+  const inner = agent("inner-" + input, outer.task_id);
+  tasks(outer);
+  started(outer);
+  result("launched");
+  tasks(outer, inner);
+  started(inner);
+  if (input === 1) {
+    // The running outer agent consumes this notification; no parent receipt or result follows.
+    notified(inner);
+    tasks(outer);
+    tasks();
+    notified(outer);
+    receipt(outer);
+    result("final", outer);
+  } else {
+    tasks(inner);
+    notified(outer);
+    receipt(outer);
+    result("outer reported", outer);
+    tasks();
+    notified(inner);
+    receipt(inner);
+    result("final", inner);
+  }
+}
+`;
     const liveSession = createLiveSession();
-    const release = createDeferred<CliBackendToolPermissionResult>();
-    const decision = { behavior: "deny" as const, message: "Fixture released." };
-    const context = await createContext(scenario, {
-      liveSession,
-      requestToolPermission: () => release.promise,
-    });
-    const results: Record<string, unknown>[] = [];
-    try {
-      for await (const record of executeClaudeCli(context)) {
+    const context = await harness.context(fixture, { liveSession }, { CHILD_TASK_TYPE: childType });
+    const turns: Record<string, unknown>[][] = [];
+    for (const prompt of ["subagent answers", "subagent ended first"]) {
+      const answers: Record<string, unknown>[] = [];
+      for await (const record of executeClaudeCli({
+        ...context,
+        prompt,
+        useResume: turns.length > 0,
+      })) {
         if (record.type !== "result") {
           continue;
         }
-        results.push(record);
-        if (results.length === 1) {
-          expect(record).toHaveProperty("openclaw_interim_result", true);
-          expect(liveSession.current()?.isIdle()).toBe(false);
-          release.resolve(decision);
-        }
+        const detail = JSON.parse(String(record.result)) as Record<string, unknown>;
+        // A wrongly held final answer leaves the iterator open; check each result as it arrives.
+        expect(record.openclaw_interim_result).toBe(detail.answer === "final" ? undefined : true);
+        answers.push(detail);
       }
-    } finally {
-      release.resolve(decision);
+      expect(liveSession.current()?.isIdle()).toBe(true);
+      turns.push(answers);
     }
-    expect(results).toHaveLength(
-      scenario.startsWith("background-parent-stopped")
-        ? 4
-        : scenario === "background-success" || scenario.startsWith("background-agent-foreground")
-          ? 2
-          : 3,
-    );
-    for (const result of results.slice(0, -1)) {
-      expect(result).toHaveProperty("openclaw_interim_result", true);
+    expect(turns.map((answers) => answers.map((detail) => detail.answer))).toEqual([
+      ["launched", "final"],
+      ["launched", "outer reported", "final"],
+    ]);
+    expect(turns[1]?.[0]?.pid).toBe(turns[0]?.[0]?.pid);
+  },
+);
+
+it("never lends a later warm turn to a descendant that outlived its foreground parent", async () => {
+  // Claude Code 2.1.310 reparents a nested background Agent when its foreground parent
+  // finishes; the main answer can arrive while that descendant still runs.
+  const fixture = String.raw`
+import { createInterface } from "node:readline";
+const send = (record) => process.stdout.write(JSON.stringify(record) + "\n");
+const system = (subtype, fields) => send({ type: "system", subtype, ...fields });
+const result = (answer) => send({ type: "result", subtype: "success", is_error: false,
+  session_id: "fixture-session", result: JSON.stringify({ answer, pid: process.pid }),
+  num_turns: 1, stop_reason: "end_turn" });
+let input = 0;
+for await (const line of createInterface({ input: process.stdin })) {
+  const message = JSON.parse(line);
+  if (message.type === "control_request") {
+    send({ type: "control_response", response: {
+      subtype: "success", request_id: message.request_id, response: {},
+    } });
+    system("init", { capabilities: ["msg_lifecycle_v1"] });
+  } else if (message.type === "user") {
+    send({ type: "command_lifecycle", state: "started", command_uuid: message.uuid });
+    if (++input > 1) {
+      result("warm input");
+      continue;
     }
-    expect(results.at(-1)).not.toHaveProperty("openclaw_interim_result");
-    const detail = resultDetail(results);
-    expect(detail.finalBackgroundAnswer).toBe(true);
-    const handle = liveSession.current();
-    expect(handle?.isIdle()).toBe(true);
-    const next = resultDetail(await collect({ ...context, prompt: "next input", useResume: true }));
-    expect(next).toMatchObject({ pid: detail.pid, turn: 2, user: "next input" });
-    expect(liveSession.current()).toBe(handle);
-  });
-
-  it.each(["local_agent", "local_workflow"])(
-    "settles the parent without a nested %s parent-lane receipt",
-    async (childType) => {
-      const liveSession = createLiveSession();
-      const context = await createContext(`nested-child-${childType}`, { liveSession });
-      const results: Record<string, unknown>[] = [];
-      for await (const record of executeClaudeCli(context)) {
-        if (record.type !== "result") {
-          continue;
-        }
-        results.push(record);
-        if (results.length === 1) {
-          expect(record).toHaveProperty("openclaw_interim_result", true);
-        } else {
-          // Assert on delivery, not a timeout: the broken owner emits this final
-          // answer as interim and then leaves its iterator open indefinitely.
-          expect(record).not.toHaveProperty("openclaw_interim_result");
-        }
-      }
-      expect(results).toHaveLength(2);
-      const final = resultDetail(results);
-      expect(final.answer).toBe("parent final");
-      const handle = liveSession.current();
-      expect(handle?.isIdle()).toBe(true);
-      const next = resultDetail(await collect({ ...context, useResume: true }));
-      expect(next).toMatchObject({ answer: "warm input", pid: final.pid });
-      expect(liveSession.current()).toBe(handle);
-    },
-  );
-
-  it.each(["late-child", "late-child-run-ids"])(
-    "retires the process when a prior turn's Agent child outlives it for %s",
-    async (scenario) => {
-      const liveSession = createLiveSession();
-      const context = await createContext(scenario, { liveSession });
-      const first = resultDetail(await collect({ ...context, prompt: "first input" }));
-      expect(first.childLaunched).toBe(true);
-      // The child would resume its Agent during a later input and act with that input's
-      // tool and MCP authority, so the process cannot stay warm.
-      expect(liveSession.current()).toBeUndefined();
-      const next = resultDetail(
-        await collect({ ...context, prompt: "next input", useResume: true }),
-      );
-      expect(next).toMatchObject({ childLaunched: true, turn: 1 });
-      expect(next.pid).not.toBe(first.pid);
-    },
-  );
-
-  it.each(["nested-descendant", "nested-descendant-reparented"])(
-    "never lends a later warm turn to a descendant that outlived its foreground parent (%s)",
-    async (scenario) => {
-      const liveSession = createLiveSession();
-      const context = await createContext(scenario, { liveSession });
-      const first = resultDetail(await collect(context));
-      expect(first.parentFinal).toBe(true);
-      // The child could resume its Agent under the next input's tool and MCP authority.
-      expect(liveSession.current()).toBeUndefined();
-      const next = resultDetail(
-        await collect({ ...context, prompt: "next input", useResume: true }),
-      );
-      expect(next).toMatchObject({ parentFinal: true, turn: 1 });
-      expect(next.pid).not.toBe(first.pid);
-    },
-  );
-
-  it.for(["background-bash-captured-stopped", "background-bash-captured-stopped-overlap"])(
-    "settles captured 2.1.286 shape for %s with same-process reuse",
-    async (scenario, { signal }) => {
-      const barrierReached = createDeferred<void>();
-      const release = createDeferred<CliBackendToolPermissionResult>();
-      const decision = { behavior: "deny" as const, message: "Fixture released." };
-      const context = await createContext(scenario, {
-        liveSession: createLiveSession(),
-        requestToolPermission: async ({ toolCallId, toolInput }) => {
-          if (toolCallId !== "captured-release") {
-            return { behavior: "allow", updatedInput: toolInput };
-          }
-          barrierReached.resolve();
-          return release.promise;
-        },
-      });
-      let settled = false;
-      const running = collect(context).then((records) => {
-        settled = true;
-        return records;
-      });
-      void running.catch(() => {});
-      try {
-        await withinTest(Promise.race([barrierReached.promise, running]), signal);
-        expect(settled).toBe(false);
-      } finally {
-        release.resolve(decision);
-      }
-      const records = await withinTest(running, signal);
-      const results = records.filter((record) => record.type === "result");
-      expect(results).toHaveLength(scenario.endsWith("-overlap") ? 2 : 1);
-      if (scenario.endsWith("-overlap")) {
-        expect(results[0]).toHaveProperty("openclaw_interim_result", true);
-      }
-      expect(results.at(-1)).not.toHaveProperty("openclaw_interim_result");
-      expect(
-        records
-          .filter((record) => record.subtype === "task_started")
-          .every((record) => record.is_backgrounded === true),
-      ).toBe(true);
-      expect(records.some((record) => record.type === "user" && record.isReplay === true)).toBe(
-        false,
-      );
-      expect(resultDetail(records).capturedShapeAnswered).toBe(true);
-      const detail = resultDetail(records);
-      expect(context.liveSession?.current()?.isIdle()).toBe(true);
-      const next = resultDetail(
-        await collect({ ...context, prompt: "next input", useResume: true }),
-      );
-      expect(next).toMatchObject({ pid: detail.pid, turn: 2, user: "next input" });
-    },
-  );
-
-  it.for([
-    "background-bash-stopped-final",
-    "background-bash-stopped-final-run-ids",
-    "background-bash-stopped-final-slow",
-    "background-bash-stopped-final-slow-run-ids",
-  ])(
-    "accepts the final answer after a TaskStopped auto-backgrounded Bash for %s",
-    async (scenario, { signal }) => {
-      const liveSession = createLiveSession();
-      const context = await createContext(scenario, {
-        liveSession,
-        requestToolPermission: async ({ toolInput }) => ({
-          behavior: "allow",
-          updatedInput: toolInput,
-        }),
-      });
-      // Native sends nothing after this result; holding it would wait for the no-output watchdog.
-      const records = await withinTest(collect(context), signal);
-      const results = records.filter((record) => record.type === "result");
-      expect(results).toHaveLength(1);
-      expect(results[0]).not.toHaveProperty("openclaw_interim_result");
-      expect(records.at(-2)).toMatchObject({
-        type: "assistant",
-        message: { stop_reason: "end_turn" },
-      });
-      const detail = resultDetail(records);
-      expect(detail).toMatchObject({ stoppedBashFinal: true, turn: 1 });
-      const handle = liveSession.current();
-      expect(handle?.isIdle()).toBe(true);
-      const next = resultDetail(
-        await collect({ ...context, prompt: "next input", useResume: true }),
-      );
-      expect(next).toMatchObject({ pid: detail.pid, turn: 2, user: "next input" });
-      expect(liveSession.current()).toBe(handle);
-    },
-  );
+    const child = { task_id: "child", task_type: "local_agent", parent_task_id: "parent" };
+    system("task_started", { task_id: "parent", task_type: "local_agent", is_backgrounded: false });
+    system("background_tasks_changed", { tasks: [child] });
+    system("task_started", { ...child, is_backgrounded: true });
+    system("task_notification", { task_id: "parent", status: "completed" });
+    system("background_tasks_changed", { tasks: [{ task_id: "child", task_type: "local_agent" }] });
+    send({ type: "command_lifecycle", state: "completed", command_uuid: message.uuid });
+    result("parent final");
+  }
+}
+`;
+  const liveSession = createLiveSession();
+  const context = await harness.context(fixture, { liveSession });
+  const first = resultDetail(await collect(context));
+  expect(first.answer).toBe("parent final");
+  expect(liveSession.current()).toBeUndefined();
+  // The next turn starts a fresh process; that process's descendant still runs, too.
+  const next = resultDetail(await collect({ ...context, useResume: true }));
+  expect(next).toMatchObject({ answer: "parent final" });
+  expect(next.pid).not.toBe(first.pid);
 });

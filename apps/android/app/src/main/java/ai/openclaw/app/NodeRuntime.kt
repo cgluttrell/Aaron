@@ -182,13 +182,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+private const val LEGACY_METADATA_REFRESH_INTERVAL_MS = 30_000L
 private const val MAX_PENDING_NOTIFICATION_EVENTS = 128
 private const val NODE_APPROVAL_COMMAND_FRESH_MS = 30_000L
 private const val CRON_RUN_TRACKING_POLL_MS = 2_000L
 private const val CRON_JOBS_PAGE_SIZE = 200
 private const val CRON_JOBS_MAX_PAGES = 100
 private const val CRON_JOBS_MAX_COUNT = CRON_JOBS_PAGE_SIZE * CRON_JOBS_MAX_PAGES
-private const val CRON_JOBS_SNAPSHOT_MAX_ATTEMPTS = 3
 private const val USAGE_INCOMPLETE_RETRY_DELAY_MS = 5_000L
 private const val USAGE_INCOMPLETE_RETRY_LIMIT = 3
 private const val OperatorAdminScope = "operator.admin"
@@ -971,6 +971,7 @@ class NodeRuntime internal constructor(
   private class GatewayConnectionContext(
     private val initialAuth: GatewayConnectAuth,
     val attempt: GatewayConnectAttempt?,
+    val tls: GatewayTlsParams?,
     // A started session owns retries and auth pauses before readiness is published.
     // Only bootstrap without operator auth may admit this role after the node connects.
     var operatorConnectAdmitted: Boolean = false,
@@ -1163,6 +1164,10 @@ class NodeRuntime internal constructor(
   private val appearancePreferenceWriteMutexes = appearancePreferenceKeys.associateWith { Mutex() }
   private val _modelCatalog = MutableStateFlow<List<GatewayModelSummary>>(emptyList())
   private val modelCatalogRefreshGuard = LatestGatewayRefreshGuard()
+  private var modelCatalogRefresh: ModelCatalogRefresh? = null
+  private var modelCatalogNeedsStatusRefresh = false
+  private var legacyMetadataRefreshJob: Job? = null
+  private var legacyMetadataRefreshPending = false
   val modelCatalog: StateFlow<List<GatewayModelSummary>> = _modelCatalog.asStateFlow()
   private val _providerModelCatalog = MutableStateFlow<List<GatewayModelSummary>>(emptyList())
   val providerModelCatalog: StateFlow<List<GatewayModelSummary>> = _providerModelCatalog.asStateFlow()
@@ -1171,6 +1176,15 @@ class NodeRuntime internal constructor(
   private val _providerModelCatalogErrorText = MutableStateFlow<NativeText?>(null)
   val providerModelCatalogErrorText: StateFlow<String?> = _providerModelCatalogErrorText.resolveOptionalNativeText()
   private val providerModelCatalogRefreshGuard = LatestGatewayRefreshGuard()
+
+  private class ModelCatalogRefresh(
+    val generation: Long,
+  ) {
+    var statusRequested = false
+  }
+
+  private var providerModelCatalogRefresh: ModelCatalogRefresh? = null
+  private var providerModelCatalogNeedsStatusRefresh = true
   private val _modelAuthProviders = MutableStateFlow<List<GatewayModelProviderSummary>>(emptyList())
   val modelAuthProviders: StateFlow<List<GatewayModelProviderSummary>> = _modelAuthProviders.asStateFlow()
   private val _talkSetupReadiness = MutableStateFlow(GatewayTalkSetupReadiness.unverified())
@@ -1725,9 +1739,14 @@ class NodeRuntime internal constructor(
     // physical lease still prevents requests and response publication.
     appearancePreferenceRefreshGuard.invalidate()
     _gatewayAgents.value = emptyList()
+    resetLegacyMetadataRefresh()
     modelCatalogRefreshGuard.invalidate()
+    modelCatalogRefresh = null
+    modelCatalogNeedsStatusRefresh = false
     _modelCatalog.value = emptyList()
     providerModelCatalogRefreshGuard.invalidate()
+    providerModelCatalogRefresh = null
+    providerModelCatalogNeedsStatusRefresh = true
     _providerModelCatalog.value = emptyList()
     _providerModelCatalogRefreshing.value = false
     _providerModelCatalogErrorText.value = null
@@ -1956,6 +1975,7 @@ class NodeRuntime internal constructor(
           gatewayAdvertisesMethod = ::gatewayAdvertisesMethod,
           gatewayAdvertisesCapability = ::gatewayAdvertisesCapability,
           currentGatewayCatalogRevision = { gatewayMethodsEpoch.value },
+          inboundMediaBasePath = { _gatewaySourcePreviewConfig.value?.basePath },
           commandOutbox = chatCommandOutbox,
           recordModelRecent = prefs::recordModelRecent,
           onSessionDeleted = ::publishChatSessionDeletion,
@@ -2324,8 +2344,13 @@ class NodeRuntime internal constructor(
     synchronized(gatewayDataScopeLock) {
       if (_mainSessionKey.value == sessionKey) return@synchronized false
       // Retire reads before publishing an agent change, including a switch back to the same agent.
+      resetLegacyMetadataRefresh()
       modelCatalogRefreshGuard.invalidate()
+      modelCatalogRefresh = null
+      modelCatalogNeedsStatusRefresh = false
       providerModelCatalogRefreshGuard.invalidate()
+      providerModelCatalogRefresh = null
+      providerModelCatalogNeedsStatusRefresh = true
       _modelCatalog.value = emptyList()
       _providerModelCatalog.value = emptyList()
       _modelAuthProviders.value = emptyList()
@@ -4445,10 +4470,10 @@ class NodeRuntime internal constructor(
     runGatewayConnectOperation {
       beforeConnect()
       activeGatewayConnection?.bootstrapHandoff?.invalidate()
-      val connection = GatewayConnectionContext(auth, acceptedConnectAttempt.value)
+      val tls = connectionManager.resolveTlsParams(endpoint)
+      val connection = GatewayConnectionContext(auth, acceptedConnectAttempt.value, tls)
       activeGatewayConnection = connection
       connection.attempt?.operatorReady?.value = null
-      val tls = connectionManager.resolveTlsParams(endpoint)
       val storedOperatorEntry = loadStoredRoleDeviceAuthEntry(endpoint, "operator")
       refreshGatewayControlPage(endpoint)
       val operatorAuth =
@@ -4746,7 +4771,9 @@ class NodeRuntime internal constructor(
     page =
       GatewayControlPage(
         baseUrl = gatewayControlPageBaseUrl(endpoint),
-        tlsFingerprintSha256 = prefs.loadGatewayTlsFingerprint(endpoint.stableId)?.let(::normalizeGatewayTlsFingerprintInput),
+        // Reflect the admitted connection's TLS, not merely a saved preference:
+        // an active pin must gate embedded auth; a saved-but-inactive pin must not.
+        tlsFingerprintSha256 = connection?.tls?.expectedFingerprint,
         connectAuth = { nonce, signedAt ->
           withCurrentCredential { credential ->
             buildNativeControlUiConnectAuth(identityStore, client, grantedScopes, credential, nonce, signedAt)
@@ -5343,6 +5370,46 @@ class NodeRuntime internal constructor(
     }
   }
 
+  private fun resetLegacyMetadataRefresh() =
+    synchronized(gatewayDataScopeLock) {
+      legacyMetadataRefreshPending = false
+      legacyMetadataRefreshJob?.cancel()
+      legacyMetadataRefreshJob = null
+    }
+
+  private fun refreshLegacyMetadata() {
+    synchronized(gatewayDataScopeLock) {
+      if (!operatorConnected || mode == NodeRuntimeMode.ScreenshotFixture) return
+      legacyMetadataRefreshPending = true
+      if (legacyMetadataRefreshJob != null) return
+      lateinit var refresh: Job
+      refresh =
+        scope.launch(start = CoroutineStart.LAZY) {
+          try {
+            while (true) {
+              synchronized(gatewayDataScopeLock) {
+                if (!legacyMetadataRefreshPending) return@launch
+                legacyMetadataRefreshPending = false
+                launch { refreshModelCatalogFromGateway(legacyHint = true) }
+                launch { refreshProviderModelsFromGateway(legacyHint = true) }
+                if (!chat.refreshCommandsFromLegacyHint()) legacyMetadataRefreshPending = true
+              }
+              // Stable 2026.9.6 publishes unflagged hints even for read completion. A fixed
+              // window bounds that feedback without postponing changes until it goes quiet.
+              // Remove this path when supported Gateways all publish semantic change flags.
+              delay(LEGACY_METADATA_REFRESH_INTERVAL_MS)
+            }
+          } finally {
+            synchronized(gatewayDataScopeLock) {
+              if (legacyMetadataRefreshJob === refresh) legacyMetadataRefreshJob = null
+            }
+          }
+        }
+      legacyMetadataRefreshJob = refresh
+      refresh.start()
+    }
+  }
+
   private fun handleGatewayEvent(
     event: String,
     payloadJson: String?,
@@ -5354,8 +5421,31 @@ class NodeRuntime internal constructor(
       applyVoiceWakeWords(payloadJson)
     }
     if (operatorConnected && (event == "config.changed" || event == "chat.metadata.changed")) {
-      refreshModelCatalog()
-      refreshProviderModels()
+      val change = if (event == "chat.metadata.changed") parseJsonParamsObject(payloadJson) else null
+      val changedAgentId = change.nonBlankString("agentId")
+      val affectsSelectedAgent = changedAgentId == null || selectedChatAgentId == null || changedAgentId.equals(selectedChatAgentId, ignoreCase = true)
+      val legacyHint =
+        event == "chat.metadata.changed" &&
+          change?.keys.orEmpty().none {
+            it == "modelCatalogChanged" || it == "modelCatalogStatusChanged" ||
+              it == "authChanged" || it == "commandsChanged" || it == "modelSelectionChanged"
+          }
+      if (legacyHint) {
+        // Filter before coalescing: another agent's hint cannot replace a relevant one.
+        if (affectsSelectedAgent) refreshLegacyMetadata()
+        return
+      }
+      // Usage publications do not change catalogs; retain auth and selection invalidation.
+      if (
+        change.boolean("modelSelectionChanged") ||
+        (affectsSelectedAgent && (change?.get("modelCatalogChanged") != JsonPrimitive(false) || change.boolean("authChanged")))
+      ) {
+        refreshModelCatalog()
+        refreshProviderModels()
+      } else if (affectsSelectedAgent && change.boolean("modelCatalogStatusChanged")) {
+        launchGatewayRefresh { refreshModelCatalogFromGateway(statusOnly = true) }
+        launchGatewayRefresh { refreshProviderModelsFromGateway(statusOnly = true) }
+      }
     }
     if (event == "config.changed" || event == GatewayEvent.UsersPrefsChanged.rawValue) {
       // Config changes invalidate the snapshot; profile changes are targeted by
@@ -6454,41 +6544,93 @@ class NodeRuntime internal constructor(
     }
   }
 
-  private suspend fun refreshModelCatalogFromGateway() {
-    val refreshGeneration = modelCatalogRefreshGuard.begin()
-    val gatewayScope = captureGatewayDataScope() ?: return
-    val agentId = selectedChatAgentId
-    if (!operatorConnected) {
-      _modelCatalog.value = emptyList()
-      _modelAuthProviders.value = emptyList()
-      return
-    }
+  private suspend fun refreshModelCatalogFromGateway(
+    legacyHint: Boolean = false,
+    statusOnly: Boolean = false,
+  ) {
+    val gatewayScope: GatewayDataScope
+    val agentId: String?
+    val attempt =
+      synchronized(gatewayDataScopeLock) {
+        gatewayScope = captureGatewayDataScope() ?: return
+        agentId = selectedChatAgentId
+        if (legacyHint && modelCatalogRefresh != null) {
+          legacyMetadataRefreshPending = true
+          return
+        }
+        if (statusOnly) {
+          modelCatalogRefresh?.let {
+            it.statusRequested = true
+            return
+          }
+          if (!modelCatalogNeedsStatusRefresh) return
+        }
+        if (!operatorConnected) {
+          _modelCatalog.value = emptyList()
+          _modelAuthProviders.value = emptyList()
+          return
+        }
+        ModelCatalogRefresh(modelCatalogRefreshGuard.begin()).also { modelCatalogRefresh = it }
+      }
+    val refreshGeneration = attempt.generation
     try {
       val params = buildJsonObject { if (agentId != null) put("agentId", JsonPrimitive(agentId)) }
       val catalog = parseGatewayModelCatalog(requestGatewayObject(gatewayScope, "models.list", params.toString()))
       modelCatalogRefreshGuard.publishGatewayRefresh(gatewayScope, refreshGeneration) {
         _modelCatalog.value = catalog.models
+        modelCatalogNeedsStatusRefresh = catalog.refreshFailed || catalog.hasPendingProviders
       }
     } catch (err: CancellationException) {
       throw err
     } catch (err: Throwable) {
+      modelCatalogRefreshGuard.publishGatewayRefresh(gatewayScope, refreshGeneration) {
+        modelCatalogNeedsStatusRefresh = true
+      }
       Log.w("OpenClawRuntime", "Model catalog refresh failed: ${err::class.java.simpleName}")
+    } finally {
+      modelCatalogRefreshGuard.publishGatewayRefresh(gatewayScope, refreshGeneration) {
+        modelCatalogRefresh = null
+        if (attempt.statusRequested && modelCatalogNeedsStatusRefresh) {
+          launchGatewayRefresh { refreshModelCatalogFromGateway(statusOnly = true) }
+        }
+      }
     }
   }
 
-  private suspend fun refreshProviderModelsFromGateway(refresh: Boolean = false) {
-    val refreshGeneration = providerModelCatalogRefreshGuard.begin()
-    val gatewayScope = captureGatewayDataScope() ?: return
-    val agentId = selectedChatAgentId
+  private suspend fun refreshProviderModelsFromGateway(
+    refresh: Boolean = false,
+    statusOnly: Boolean = false,
+    legacyHint: Boolean = false,
+  ) {
+    val gatewayScope: GatewayDataScope
+    val agentId: String?
+    val attempt =
+      synchronized(gatewayDataScopeLock) {
+        gatewayScope = captureGatewayDataScope() ?: return
+        agentId = selectedChatAgentId
+        if (legacyHint && providerModelCatalogRefresh != null) {
+          legacyMetadataRefreshPending = true
+          return
+        }
+        if (statusOnly) {
+          providerModelCatalogRefresh?.let {
+            it.statusRequested = true
+            return
+          }
+          if (!providerModelCatalogNeedsStatusRefresh) return
+        }
+        ModelCatalogRefresh(providerModelCatalogRefreshGuard.begin()).also { providerModelCatalogRefresh = it }
+      }
+    val refreshGeneration = attempt.generation
     providerModelCatalogRefreshGuard.publishGatewayRefresh(gatewayScope, refreshGeneration) {
       _providerModelCatalogRefreshing.value = true
-      _providerModelCatalogErrorText.value = null
     }
     if (!operatorConnected) {
       providerModelCatalogRefreshGuard.publishGatewayRefresh(gatewayScope, refreshGeneration) {
         _providerModelCatalog.value = emptyList()
         _modelAuthProviders.value = emptyList()
         _providerModelCatalogRefreshing.value = false
+        providerModelCatalogRefresh = null
       }
       return
     }
@@ -6499,12 +6641,15 @@ class NodeRuntime internal constructor(
         providerModelCatalogRefreshGuard.publishGatewayRefresh(gatewayScope, refreshGeneration) {
           // The Gateway owns compatible inventory; an empty result can revoke old choices.
           _providerModelCatalog.value = catalog.models
-          if (catalog.refreshFailed) {
-            _providerModelCatalogErrorText.value = nativeText("Some models could not be refreshed. Tap Refresh to retry.")
-          }
+          providerModelCatalogNeedsStatusRefresh = catalog.refreshFailed || catalog.hasPendingProviders
+          _providerModelCatalogErrorText.value =
+            if (catalog.refreshFailed) nativeText("Some models could not be refreshed. Tap Refresh to retry.") else null
         }
+      } catch (err: CancellationException) {
+        throw err
       } catch (err: Throwable) {
         providerModelCatalogRefreshGuard.publishGatewayRefresh(gatewayScope, refreshGeneration) {
+          providerModelCatalogNeedsStatusRefresh = err !is ProviderModelConfigUnsupported
           _providerModelCatalogErrorText.value =
             if (err is ProviderModelConfigUnsupported) {
               nativeText("Update your Gateway to view provider model config.")
@@ -6534,6 +6679,10 @@ class NodeRuntime internal constructor(
     } finally {
       providerModelCatalogRefreshGuard.publishGatewayRefresh(gatewayScope, refreshGeneration) {
         _providerModelCatalogRefreshing.value = false
+        providerModelCatalogRefresh = null
+        if (attempt.statusRequested && providerModelCatalogNeedsStatusRefresh) {
+          launchGatewayRefresh { refreshProviderModelsFromGateway(statusOnly = true) }
+        }
       }
     }
   }
@@ -6577,10 +6726,7 @@ class NodeRuntime internal constructor(
           nextWakeAtMs = statusRoot.long("nextWakeAtMs"),
         )
 
-      val jobs =
-        requireNotNull((1..CRON_JOBS_SNAPSHOT_MAX_ATTEMPTS).firstNotNullOfOrNull { requestCronJobsSnapshot(gatewayScope) }) {
-          "Gateway cron jobs changed repeatedly while loading."
-        }
+      val jobs = requestCronJobsSnapshot(gatewayScope)
       val sortedJobs =
         jobs.sortedWith(
           compareBy<GatewayCronJobSummary> { it.nextRunAtMs == null }
@@ -6604,12 +6750,9 @@ class NodeRuntime internal constructor(
 
   private suspend fun requestCronJobsSnapshot(
     gatewayScope: GatewayDataScope,
-  ): List<GatewayCronJobSummary>? {
+  ): List<GatewayCronJobSummary> {
     val jobs = mutableListOf<GatewayCronJobSummary>()
-    val jobIds = mutableSetOf<String>()
     var offset = 0
-    var expectedTotal: Long? = null
-    var expectedSnapshotRevision: String? = null
     repeat(CRON_JOBS_MAX_PAGES) {
       val listParams =
         buildJsonObject {
@@ -6631,29 +6774,12 @@ class NodeRuntime internal constructor(
       require(total in 0L..CRON_JOBS_MAX_COUNT.toLong()) {
         "Gateway returned an invalid cron jobs total."
       }
-      if (expectedTotal != null && total != expectedTotal) return null
-      val snapshotRevision =
-        (listRoot?.get("snapshotRevision") as? JsonPrimitive)
-          ?.contentOrNull
-          ?.trim()
-          ?.takeIf { it.isNotEmpty() }
-      // A captured total distinguishes the first page from legacy pages without a revision.
-      if (expectedTotal != null && snapshotRevision != expectedSnapshotRevision) return null
-      expectedTotal = total
-      expectedSnapshotRevision = snapshotRevision
-      for (job in pageJobs) {
-        // Offset pages are separately locked by the Gateway. A mutation between
-        // calls can shift a boundary; discard the partial snapshot and retry.
-        if (!jobIds.add(job.id)) return null
-      }
       jobs += pageJobs
       require(jobs.size <= CRON_JOBS_MAX_COUNT) { "Gateway returned too many cron jobs." }
-      require(total >= jobs.size.toLong()) {
-        "Gateway returned an invalid cron jobs total."
-      }
       val nextOffset =
         nextCronJobsPageOffset(listRoot, offset, rawJobs?.size ?: 0)
-          ?: return jobs.takeIf { it.size.toLong() == expectedTotal }
+          // Paging is best effort when jobs change mid-refresh; the next refresh picks up omissions.
+          ?: return jobs.distinctBy { it.id }
       require(nextOffset <= CRON_JOBS_MAX_COUNT) { "Gateway returned too many cron jobs." }
       offset = nextOffset
     }

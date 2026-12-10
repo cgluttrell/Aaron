@@ -15,7 +15,6 @@ import {
   scanSkillBundle,
 } from "../security/skill-bundle-scan.js";
 import { SkillLibraryError } from "../skill-library-error.js";
-import { assertUpdateContainsFullSkillBody } from "./authoring.js";
 import {
   decodeSkillLibraryFile,
   prepareSkillLibraryBundle,
@@ -96,7 +95,6 @@ export async function saveSkillLibrary(
   }
   if (previous) {
     assertSkillLibraryRevision(previous, params.expectedRevision);
-    assertUpdateContainsFullSkillBody(params.content);
   } else if (params.expectedRevision !== null) {
     throw new SkillLibraryError("CONFLICT", "A new skill requires expectedRevision: null.");
   }

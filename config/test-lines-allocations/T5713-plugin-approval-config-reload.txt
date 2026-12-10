@@ -1,0 +1,3 @@
+# Exact net regression-test lines for T5713: a pending plugin approval survives
+# a managed approvals.plugin mode change on the real Gateway reload path.
+37

@@ -2,12 +2,15 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { writeFixtureJson } from "../cli/cli-fixtures.test-support.js";
+import { createCliTtyMock } from "../cli/test-runtime-capture.js";
 import { createConfigIO } from "../config/io.factory.js";
 import { patchConfigHealthEntryToStore } from "../config/io.health-state.js";
 import { promoteConfigSnapshotToLastKnownGood, readConfigFileSnapshot } from "../config/io.js";
 import { createConfigHealthFingerprint } from "../config/io.observe-state.js";
+import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
 import { replaceSessionEntry } from "../config/sessions/session-accessor.js";
-import { replaceTranscriptEvents } from "../config/sessions/session-accessor.sqlite-transcript-write.js";
+import { replaceTranscriptEvents } from "../config/sessions/session-accessor.sqlite-transcript-write.test-support.js";
 import { writeOpenClawConfig } from "../config/test-helpers.js";
 import {
   readDeferredPluginMigrations,
@@ -24,7 +27,7 @@ import { createUpdateRun, getUpdateRun } from "../infra/update-run-ledger.js";
 import { ABANDONED_UPDATE_RUN_MS } from "../infra/update-run-timeouts.js";
 import { resetLogger, setLoggerOverride } from "../logging/logger.js";
 import { loggingState } from "../logging/state.js";
-import { readPersistedInstalledPluginIndexInstallRecords } from "../plugins/installed-plugin-index-records.js";
+import { readPersistedInstalledPluginIndexInstallRecordsAsync } from "../plugins/installed-plugin-index-records.js";
 import { seedInstalledPluginIndex } from "../plugins/test-helpers/installed-plugin-index.js";
 import { readConfigMachineState } from "../state/config-machine-state.js";
 import type { DB as OpenClawAgentKyselyDatabase } from "../state/openclaw-agent-db.generated.js";
@@ -81,16 +84,12 @@ function runDoctorConfigPreflight(
 }
 
 async function withStdoutIsTTY<T>(isTTY: boolean, run: () => Promise<T>): Promise<T> {
-  const original = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
-  Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: isTTY });
+  const ttyMock = createCliTtyMock([process.stdout]);
+  ttyMock.set(isTTY);
   try {
     return await run();
   } finally {
-    if (original) {
-      Object.defineProperty(process.stdout, "isTTY", original);
-    } else {
-      Reflect.deleteProperty(process.stdout, "isTTY");
-    }
+    ttyMock.restore();
   }
 }
 
@@ -137,7 +136,7 @@ describe("runDoctorConfigPreflight", () => {
     { selector: "environment", sidecarBytes: "not JSON" },
     { selector: "prefixed-include", sidecarBytes: "retired encrypted bytes" },
   ])(
-    "refuses retired OAuth sidecars before repairing config ($selector selector)",
+    "repairs selected config without consuming retired OAuth sidecars ($selector selector)",
     async ({ selector, sidecarBytes }) => {
       await withDoctorConfigPreflightHome(async (home) => {
         const configPath = path.join(home, ".openclaw", "openclaw.json");
@@ -154,36 +153,25 @@ describe("runDoctorConfigPreflight", () => {
         )}`;
         await fs.mkdir(path.dirname(configPath), { recursive: true });
         if (selector === "prefixed-include") {
-          await fs.writeFile(
-            path.join(path.dirname(configPath), "auth-selector.json"),
-            JSON.stringify(config),
-          );
+          await writeFixtureJson(path.join(path.dirname(configPath), "auth-selector.json"), config);
         }
         await fs.writeFile(configPath, originalConfig);
-        const backupPath = `${configPath}.bak`;
-        const backupBytes = "{}\n";
-        await fs.writeFile(backupPath, backupBytes);
         const authStorePath = path.join(home, ".openclaw/agents/main/agent/auth-profiles.json");
         await fs.mkdir(path.dirname(authStorePath), { recursive: true });
-        await fs.writeFile(
-          authStorePath,
-          JSON.stringify({
-            profiles: {
-              "openai-codex:default": {
-                type: "oauth",
+        await writeFixtureJson(authStorePath, {
+          profiles: {
+            "openai-codex:default": {
+              type: "oauth",
+              provider: "openai-codex",
+              oauthRef: {
+                source: "openclaw-credentials",
                 provider: "openai-codex",
-                oauthRef: {
-                  source: "openclaw-credentials",
-                  provider: "openai-codex",
-                  id: "a".repeat(32),
-                },
+                id: "a".repeat(32),
               },
             },
-          }),
-        );
-        const stateFiles = (await fs.readdir(path.dirname(configPath))).toSorted();
-        const legacyDir = path.join(home, ".clawdbot");
-        await fs.mkdir(legacyDir);
+          },
+        });
+        const authBytes = await fs.readFile(authStorePath);
         const sidecarDir = path.join(oauthDir, "auth-profiles");
         const sidecarPath = path.join(sidecarDir, `${"a".repeat(32)}.json`);
         await fs.mkdir(sidecarDir, { recursive: true });
@@ -192,16 +180,26 @@ describe("runDoctorConfigPreflight", () => {
         await withEnvAsync(
           { OPENCLAW_OAUTH_DIR: selector === "environment" ? oauthDir : undefined },
           async () => {
-            for (let pass = 0; pass < 2; pass += 1) {
-              await expect(runDoctorConfigPreflight(doctorRepairOptions)).rejects.toThrow(
-                "Upgrade through OpenClaw 2026.9.7",
-              );
+            const repaired = await runDoctorConfigPreflight(configRepairOptions);
+            expect(repaired.snapshot.valid).toBe(true);
+            expect(repaired.snapshot.config).toMatchObject(config);
+            expect(await fs.readFile(authStorePath)).toEqual(authBytes);
+            expect(await fs.readFile(sidecarPath, "utf8")).toBe(sidecarBytes);
+            expect(await fs.readdir(sidecarDir)).toEqual([path.basename(sidecarPath)]);
+            if (selector === "prefixed-include") {
+              expect(JSON.parse(await fs.readFile(configPath, "utf8"))).toEqual({
+                $include: "auth-selector.json",
+              });
+              expect(
+                JSON.parse(
+                  await fs.readFile(
+                    path.join(path.dirname(configPath), "auth-selector.json"),
+                    "utf8",
+                  ),
+                ),
+              ).toEqual(config);
+            } else {
               expect(await fs.readFile(configPath, "utf8")).toBe(originalConfig);
-              expect(await fs.readFile(backupPath, "utf8")).toBe(backupBytes);
-              expect((await fs.readdir(path.dirname(configPath))).toSorted()).toEqual(stateFiles);
-              expect((await fs.lstat(legacyDir)).isSymbolicLink()).toBe(false);
-              expect(await fs.readFile(sidecarPath, "utf8")).toBe(sidecarBytes);
-              expect(await fs.readdir(sidecarDir)).toEqual([path.basename(sidecarPath)]);
             }
           },
         );
@@ -266,7 +264,7 @@ describe("runDoctorConfigPreflight", () => {
         expect(await fs.readFile(`${configPath}.bak`, "utf8")).toBe(original);
         const repaired = JSON.parse(await fs.readFile(configPath, "utf8"));
         expect(repaired.plugins).toEqual(config.plugins);
-        expect(readPersistedInstalledPluginIndexInstallRecords()).toEqual({
+        expect(await readPersistedInstalledPluginIndexInstallRecordsAsync()).toEqual({
           existing: canonical,
         });
         expect((await runStartupConfigPreflight({ gateway: true })).snapshot.valid).toBe(true);
@@ -302,7 +300,9 @@ describe("runDoctorConfigPreflight", () => {
 
         await expect(runDoctorConfigPreflight(options)).rejects.toThrow(/plugins\.installs/);
         expect(await fs.readFile(configPath, "utf8")).toBe(restored);
-        expect(readPersistedInstalledPluginIndexInstallRecords()).toEqual({ existing: canonical });
+        expect(await readPersistedInstalledPluginIndexInstallRecordsAsync()).toEqual({
+          existing: canonical,
+        });
         expect(await fs.readFile(`${configPath}.bak`, "utf8").catch(() => undefined)).toBe(
           backupBefore,
         );
@@ -660,6 +660,10 @@ describe("runDoctorConfigPreflight", () => {
           const scope = {
             agentId: "main",
             env: { ...process.env },
+            storePath: resolveSessionStorePathCore(undefined, {
+              agentId: "main",
+              env: process.env,
+            }),
             sessionKey: "agent:main:historical-directives",
             sessionId: "historical-directives",
           };
@@ -703,7 +707,7 @@ describe("runDoctorConfigPreflight", () => {
 
             expect(readEventJson()).toBe(originalJson);
             // Preserve the same process: readiness must not suppress plain Doctor.
-            const doctor = await prepareDoctorContext(configPath, {
+            await using doctor = await prepareDoctorContext(configPath, {
               options: { nonInteractive: true },
             });
 

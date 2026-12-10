@@ -18,12 +18,6 @@ const ANTHROPIC_MESSAGES_FALLBACK_CONTEXT_DIVISOR = 4;
 export type AnthropicTransportOptions = AnthropicOptions &
   Pick<SimpleStreamOptions, "reasoning" | "thinkingBudgets" | "stop"> & {
     authProfileId?: string;
-    /**
-     * Installed Claude Code version probed by the Anthropic provider. Used only as OAuth
-     * identity evidence and never sent as a header. It carries the version when the OAuth key
-     * is injected below the provider wrapper, where no user-agent can be added (T2831).
-     */
-    claudeCodeInstalledVersion?: string;
   };
 
 function resolvePositiveAnthropicTokenLimit(value: unknown): number | undefined {
@@ -97,7 +91,6 @@ export function resolveAnthropicTransportOptions(
     headers: options?.headers,
     onPayload: options?.onPayload,
     onResponse: options?.onResponse,
-    maxRetryDelayMs: options?.maxRetryDelayMs,
     metadata: options?.metadata,
     interleavedThinking: options?.interleavedThinking,
     toolChoice: options?.toolChoice,
@@ -107,6 +100,7 @@ export function resolveAnthropicTransportOptions(
     anthropicServerCompaction: options?.anthropicServerCompaction,
     anthropicCompactThreshold: options?.anthropicCompactThreshold,
     cacheTtlPruning: options?.cacheTtlPruning,
+    onClaudeCodeVersionRequired: options?.onClaudeCodeVersionRequired,
     ...(options?.authProfileId ? { authProfileId: options.authProfileId } : {}),
   } satisfies AnthropicTransportOptions);
   resolved.reasoning = applyAnthropicThinkingOptions(model, resolved, options, "transport");
@@ -116,7 +110,9 @@ export function resolveAnthropicTransportOptions(
 /** Keep both entry points on one thinking mode while retaining their output-budget policies. */
 export function applyAnthropicThinkingOptions(
   model: Model<"anthropic-messages">,
-  resolved: AnthropicOptions & { maxTokens: number },
+  resolved: Pick<AnthropicOptions, "thinkingEnabled" | "thinkingBudgetTokens" | "effort"> & {
+    maxTokens: number;
+  },
   options: Pick<SimpleStreamOptions, "reasoning" | "thinkingBudgets"> | undefined,
   profile: "provider" | "transport",
 ): SimpleStreamOptions["reasoning"] {
@@ -129,11 +125,7 @@ export function applyAnthropicThinkingOptions(
     resolved.thinkingEnabled = false;
     return reasoning;
   }
-  if (
-    !reasoning ||
-    supportsClaudeAdaptiveThinking(model) ||
-    (!managed && defaultsClaudeAdaptiveThinking(model))
-  ) {
+  if (!reasoning || supportsClaudeAdaptiveThinking(model)) {
     resolved.thinkingEnabled = Boolean(reasoning) || defaultsClaudeAdaptiveThinking(model);
     if (resolved.thinkingEnabled) {
       resolved.effort = resolveAnthropicThinkingEffort(model, reasoning);

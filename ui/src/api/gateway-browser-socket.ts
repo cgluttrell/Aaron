@@ -6,6 +6,7 @@ import {
 } from "@openclaw/gateway-client/browser";
 import { gatewayWebSocketTransportUrl, uiDevGatewayResourceUrl } from "../dev-gateway.ts";
 import { formatUiError } from "../lib/format-error.ts";
+import { listen } from "../lib/reactive/listener.ts";
 
 const BROWSER_WEBSOCKET_CONSTRUCTOR_ERROR_CODE = "BROWSER_WEBSOCKET_CONSTRUCTOR_ERROR";
 export const BROWSER_WEBSOCKET_SECURITY_ERROR_CODE = "BROWSER_WEBSOCKET_SECURITY_ERROR";
@@ -50,6 +51,7 @@ export async function probeGatewayReachability(url: string, signal: AbortSignal)
     const response = await fetch(probe, {
       cache: "no-store",
       credentials: "same-origin",
+      headers: { "X-OpenClaw-Reachability-Probe": "1" },
       redirect: "error",
       signal,
     });
@@ -76,9 +78,9 @@ export function createBrowserGatewaySocket(
   maxPayloadBytes?: () => number | undefined,
 ): GatewayProtocolSocket {
   const socket = new WebSocket(gatewayWebSocketTransportUrl(url));
+  const listeners = new AbortController();
+  const listenerOptions = { signal: listeners.signal };
   let opening = true;
-  // Local retirement ignores native events a dead peer may deliver later.
-  let retired = false;
   let openingTimer: ReturnType<typeof setTimeout> | undefined;
   const finishOpening = () => {
     opening = false;
@@ -88,35 +90,35 @@ export function createBrowserGatewaySocket(
     }
   };
   const finishClose = (code: number, reason: string) => {
-    if (retired) {
+    if (listeners.signal.aborted) {
       return;
     }
     finishOpening();
     // The protocol owner can reconnect synchronously from this terminal callback.
-    retired = true;
+    listeners.abort();
     handlers.close(code, reason);
   };
 
-  socket.addEventListener("open", () => {
-    if (retired) {
-      return;
-    }
-    finishOpening();
-    handlers.open();
-  });
-  socket.addEventListener("message", (event) => {
-    if (!retired) {
-      handlers.message(String(event.data ?? ""));
-    }
-  });
-  socket.addEventListener("close", (event) => finishClose(event.code, event.reason));
-  socket.addEventListener("error", () => {
-    if (retired) {
-      return;
-    }
-    finishOpening();
-    handlers.error(new Error("websocket error"));
-  });
+  listen(
+    socket,
+    "open",
+    () => {
+      finishOpening();
+      handlers.open();
+    },
+    listenerOptions,
+  );
+  listen(socket, "message", (event) => handlers.message(String(event.data ?? "")), listenerOptions);
+  listen(socket, "close", (event) => finishClose(event.code, event.reason), listenerOptions);
+  listen(
+    socket,
+    "error",
+    () => {
+      finishOpening();
+      handlers.error(new Error("websocket error"));
+    },
+    listenerOptions,
+  );
 
   // The protocol challenge timer starts after `open`. Bound the browser's
   // opening phase to the same default preauth budget used by the Node client.
@@ -136,7 +138,7 @@ export function createBrowserGatewaySocket(
   }, DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS);
 
   return {
-    isOpen: () => !retired && socket.readyState === WebSocket.OPEN,
+    isOpen: () => !listeners.signal.aborted && socket.readyState === WebSocket.OPEN,
     send: (data) => {
       const limit = maxPayloadBytes?.();
       if (limit !== undefined && new TextEncoder().encode(data).byteLength > limit) {
@@ -145,7 +147,7 @@ export function createBrowserGatewaySocket(
       socket.send(data);
     },
     close: (code, reason) => {
-      if (retired) {
+      if (listeners.signal.aborted) {
         return;
       }
       finishOpening();

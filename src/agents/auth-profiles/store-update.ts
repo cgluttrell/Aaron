@@ -20,6 +20,7 @@ import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.pa
 import { captureOpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.js";
 import { runOpenClawStateWorkerOperation } from "../../state/openclaw-state-worker-store.js";
 import { isUserModelAuthProfileId } from "../../state/user-model-account-id.js";
+import { takeAuthProfileAuthorizationWriteIntents } from "./authorization-lifetime.js";
 import {
   AUTH_STORE_VERSION,
   authProfilesLog,
@@ -29,8 +30,8 @@ import { observeCanonicalAuthProfileCredentials } from "./credential-observation
 import type { createExternalAuthRuntime } from "./external-auth.js";
 import type { InlineAuthFailureOperations } from "./inline-usage-kernel.js";
 import {
-  assertAuthProfileMigrationCandidates,
   assertAuthProfileMigrationStateAtDatabasePath,
+  prepareAuthProfileMigrationCandidates,
 } from "./legacy-source-diagnostic.js";
 import { resolveLegacyAuthProfileSourceCandidates } from "./legacy-source-files.js";
 import { getRuntimeAuthProfileStoreMutationRevisionAtDatabasePath } from "./mutation-lineage.js";
@@ -45,7 +46,14 @@ import {
 } from "./persisted.js";
 import { withPersonalAuthProfileStore } from "./personal-store.js";
 import type { LoadAuthProfileStoreOptions } from "./runtime-read.js";
-import { assertPersonalAuthProfileRuntime, getWorkerAuthProfileWrites } from "./runtime-scope.js";
+import {
+  assertPersonalAuthProfileRuntime,
+  getScopedAuthProfileEnv,
+  getScopedSharedAuthStore,
+  getWorkerAuthProfileWrites,
+  isEnvOnlyAuthProfileRuntime,
+  resolveRuntimeAuthProfileAgentDir,
+} from "./runtime-scope.js";
 import {
   getRuntimeAuthProfileStoreSnapshotAtDatabasePath,
   invalidateRuntimeAuthProfileStoreSnapshotsForOwner,
@@ -63,27 +71,37 @@ import {
 } from "./sqlite.js";
 import type { SaveAuthProfileStoreOptions } from "./store-save.js";
 import { watchAuthProfileNativeCommits } from "./store-update-commit.js";
-import type {
-  AuthStoreUpdatePrepared,
-  AuthStoreUpdateCommitted,
-  AuthStoreUpdateCommittedWire,
-  AuthStoreUpdateResponse,
-} from "./store-update-kernel.js";
-import { publishAuthProfileStoreUpdate } from "./store-update-publication.js";
+import {
+  createAuthProfileStoreUpdatePublication,
+  publishAuthProfileStoreUpdate,
+} from "./store-update-publication.js";
 import {
   sendAuthProfileUpdateValue,
   receiveAuthProfileUpdateValue,
 } from "./store-update-transfer.js";
+import type {
+  AuthStoreUpdatePrepared,
+  AuthStoreUpdateCommitted,
+  AuthStoreUpdateResponse,
+  AuthStoreUpdateResponseWire,
+} from "./store-update.worker.js";
 import type { AuthStoreUpdateInput } from "./store.worker-contract.js";
 import type { AuthProfileStore, PreparedAuthProfileStoreOwner } from "./types.js";
 import { reserveAuthProfileUsagePreparation, runAuthProfileUsage } from "./usage-lifecycle.js";
-import { captureAuthProfileWriteExecution } from "./write-execution.js";
+import {
+  captureAuthProfileCandidateWriteExecution,
+  captureAuthProfileWriteExecution,
+} from "./write-execution.js";
 
 class AuthProfileSharedSourceChangedError extends Error {}
 
 /** The existing SQLite worker owns BEGIN/read/save/COMMIT; host callbacks keep their scope. */
 type AuthProfileStoreUpdate = {
-  existingDatabaseTarget?: { kind: "agent"; agentId: string; path: string; env: NodeJS.ProcessEnv };
+  existingDatabaseTarget?: Parameters<typeof captureAuthProfileWriteExecution>[0] & {
+    kind: "agent";
+    agentId: string;
+    env: NodeJS.ProcessEnv;
+  };
   agentDir?: string;
   envOnly: boolean;
   peerGeneration?: AuthStoreUpdateInput["peerGeneration"];
@@ -101,6 +119,25 @@ type AuthProfileStoreUpdate = {
     committedIsCurrent: () => boolean,
   ) => Promise<void>;
 };
+
+export function createAuthProfileStoreUpdatePublisher(
+  failureMessage?: string,
+): AuthProfileStoreUpdate["publish"] {
+  return async (committed, owner, ...publication) => {
+    if (!committed) {
+      return;
+    }
+    try {
+      await publishAuthProfileStoreUpdate(owner, committed, ...publication);
+    } catch (error) {
+      if (!failureMessage) {
+        throw error;
+      }
+      invalidateRuntimeAuthProfileStoreSnapshotsForOwner(owner);
+      reportCommittedInlineAuthFailure(failureMessage, error);
+    }
+  };
+}
 
 export function runAuthProfileStoreUpdate(params: AuthProfileStoreUpdate): Promise<void> {
   const env = prepareAuthProfileWriteEnvironment(params.options);
@@ -126,7 +163,10 @@ export function runAuthProfileStoreUpdate(params: AuthProfileStoreUpdate): Promi
             env,
           }
         : undefined);
-    const execution = target ? captureAuthProfileWriteExecution({ ...target, env }) : undefined;
+    let execution =
+      target && !params.existingDatabaseTarget
+        ? captureAuthProfileWriteExecution({ ...target, env })
+        : undefined;
     let transferred = false;
     let followsCapturedAgent = true;
     const assertCurrent = () => {
@@ -144,14 +184,19 @@ export function runAuthProfileStoreUpdate(params: AuthProfileStoreUpdate): Promi
         : []),
     ]);
     try {
+      // Candidates already pin their file; reserve FIFO order before async executor admission.
+      if (params.existingDatabaseTarget) {
+        execution = await captureAuthProfileCandidateWriteExecution(params.existingDatabaseTarget);
+      }
       await reservation.ready;
       const prepared = await prepareAuthProfileWriteTransactionAsync(
         params.agentDir,
         { ...params.options, env },
         assertCurrent,
+        params.existingDatabaseTarget,
       );
       assertCurrent();
-      const databaseTarget = params.existingDatabaseTarget ?? prepared.databaseTarget;
+      const { databaseTarget } = prepared;
       transferred = databaseTarget.kind === "agent" && databaseTarget.path === target?.path;
       // Bootstrap's acknowledged handoff selects the already-captured shared-state owner.
       followsCapturedAgent = transferred;
@@ -254,26 +299,55 @@ async function runPreparedAuthProfileStoreUpdate(
         );
       }
     };
-    const receive = (request: SqliteWorkerAdmissionRequest): boolean => {
+    let preparedUpdate: AuthStoreUpdatePrepared | undefined;
+    const prepareUpdate = async (request: SqliteWorkerAdmissionRequest) => {
       const facts = request.facts;
       if (
         !isRecord(facts) ||
         facts.kind !== "auth-store-update" ||
         !(facts.port instanceof MessagePort)
       ) {
-        return false;
+        return;
       }
       if (exchangePort) {
         throw new Error("Auth profile updater was already invoked");
       }
       exchangePort = facts.port;
       // SAFETY: The paired worker queues all prepared fields before requesting the callback grant.
-      const prepared = receiveAuthProfileUpdateValue(exchangePort) as AuthStoreUpdatePrepared;
-      const response = params.update(prepared, owner);
+      preparedUpdate = receiveAuthProfileUpdateValue(exchangePort) as AuthStoreUpdatePrepared;
+      if (!params.envOnly) {
+        await prepareAuthProfileMigrationCandidates({
+          databasePath: owner.databasePath,
+          candidates: resolveLegacyAuthProfileSourceCandidates({
+            agentDir: params.agentDir,
+            env: owner.env,
+          }),
+          hasCredentials: Object.keys(preparedUpdate.store.profiles).length > 0,
+          assertCurrent: assertRequest,
+        });
+      }
+    };
+    const receive = (): boolean => {
+      if (!preparedUpdate || !exchangePort) {
+        return false;
+      }
+      const response = params.update(preparedUpdate, owner);
+      preparedUpdate = undefined;
       if (params.envOnly && response.save) {
         captureSharedSource();
       }
-      sendAuthProfileUpdateValue(exchangePort, response);
+      sendAuthProfileUpdateValue(
+        exchangePort,
+        response.save
+          ? ({
+              ...response,
+              authorizationIntents:
+                "store" in response
+                  ? takeAuthProfileAuthorizationWriteIntents(response.store.profiles)
+                  : [],
+            } satisfies AuthStoreUpdateResponseWire)
+          : response,
+      );
       return true;
     };
     const collectCommitted = () => {
@@ -282,22 +356,18 @@ async function runPreparedAuthProfileStoreUpdate(
       if (exchangePort) {
         // SAFETY: The paired worker queues canonical fields before requesting its commit grant.
         const received = receiveAuthProfileUpdateValue(exchangePort) as
-          | AuthStoreUpdateCommittedWire
+          | AuthStoreUpdateCommitted
           | undefined;
-        committed = received && {
-          ...received,
-          publication: {
-            ...received.publication,
-            oauthRefreshClaimIds: new Map(
-              received.publication.oauthRefreshClaimIds.map(([profileId, claimId]) => [
-                profileId,
-                claimId ?? undefined,
-              ]),
-            ),
-          },
-        };
+        committed = received;
       }
+      return committed;
     };
+    const withCredentialPublication = createAuthProfileStoreUpdatePublication({
+      databasePath: owner.databasePath,
+      collectCommitted,
+      committedIsCurrent: () => committedIsCurrent(),
+      assertCurrent: () => assertAuthority(),
+    });
     const input = {
       owner: {
         databasePath: owner.databasePath,
@@ -330,29 +400,33 @@ async function runPreparedAuthProfileStoreUpdate(
         },
         {
           assertCurrent: assertOwner,
-          createAdmission: () => {
+          createAdmission: withCredentialPublication((collect) => () => {
             let phase: "waiting" | "transaction" | "commit" = "waiting";
             return {
               nativeLocations: [owner.databasePath],
-              admission: createSqliteWorkerOperationAdmission((request, grant) => {
-                assertRequest();
-                if (phase === "waiting" && request.stage === "transaction" && receive(request)) {
+              admission: createSqliteWorkerOperationAdmission(
+                (request, grant) => {
                   assertRequest();
-                  phase = "transaction";
-                } else if (phase === "transaction" && request.stage === "commit") {
-                  collectCommitted();
-                  assertRequest();
-                  phase = "commit";
-                } else {
-                  throw new Error("Auth profile worker requested authority out of order");
-                }
-                if (!grant()) {
-                  throw new Error("Auth profile worker authority expired");
-                }
-                commitGranted ||= request.stage === "commit";
-              }),
+                  if (phase === "waiting" && request.stage === "transaction" && receive()) {
+                    assertRequest();
+                    phase = "transaction";
+                  } else if (phase === "transaction" && request.stage === "commit") {
+                    collect();
+                    assertRequest();
+                    phase = "commit";
+                  } else {
+                    throw new Error("Auth profile worker requested authority out of order");
+                  }
+                  if (!grant()) {
+                    throw new Error("Auth profile worker authority expired");
+                  }
+                  commitGranted ||= request.stage === "commit";
+                },
+                undefined,
+                prepareUpdate,
+              ),
             };
-          },
+          }),
         },
       );
     }
@@ -365,42 +439,46 @@ async function runPreparedAuthProfileStoreUpdate(
     const source: AgentDatabaseRequestExecutionSource = {
       assertCurrent,
       createAdmission(binding) {
-        return () => {
+        return withCredentialPublication((collect) => () => {
           let transactionFacts: unknown;
           return {
             nativeLocations: binding.nativeLocations,
-            admission: createSqliteWorkerOperationAdmission((request, grant) => {
-              assertRequest();
-              if (request.stage === "transaction") {
-                transactionFacts = request.facts;
-                if (!params.envOnly) {
-                  captureSharedSource();
+            admission: createSqliteWorkerOperationAdmission(
+              (request, grant) => {
+                assertRequest();
+                if (request.stage === "transaction") {
+                  transactionFacts = request.facts;
+                  if (!params.envOnly) {
+                    captureSharedSource();
+                  }
                 }
-              }
-              if (
-                request.stage === "prepare" &&
-                isRecord(request.facts) &&
-                request.facts.kind === "auth-store-update"
-              ) {
-                if (!transactionFacts) {
-                  throw new Error("Auth profile callback requires transaction admission");
+                if (
+                  request.stage === "prepare" &&
+                  isRecord(request.facts) &&
+                  request.facts.kind === "auth-store-update"
+                ) {
+                  if (!transactionFacts) {
+                    throw new Error("Auth profile callback requires transaction admission");
+                  }
+                  binding.authorize({ stage: "prepare", facts: transactionFacts });
+                  receive();
+                } else {
+                  binding.authorize(request);
                 }
-                binding.authorize({ stage: "prepare", facts: transactionFacts });
-                receive(request);
-              } else {
-                binding.authorize(request);
-              }
-              if (request.stage === "commit") {
-                collectCommitted();
-              }
-              assertRequest();
-              if (!grant()) {
-                throw new Error("Auth profile worker authority expired");
-              }
-              commitGranted ||= request.stage === "commit";
-            }, binding.attachment),
+                if (request.stage === "commit") {
+                  collect();
+                }
+                assertRequest();
+                if (!grant()) {
+                  throw new Error("Auth profile worker authority expired");
+                }
+                commitGranted ||= request.stage === "commit";
+              },
+              binding.attachment,
+              prepareUpdate,
+            ),
           };
-        };
+        });
       },
     };
     let outcome: Result<void, unknown>;
@@ -434,6 +512,11 @@ async function runPreparedAuthProfileStoreUpdate(
           return result.value;
         },
         true,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        params.existingDatabaseTarget?.identity,
       );
       outcome = { ok: true, value };
     } catch (error) {
@@ -477,10 +560,6 @@ export function createAuthProfileStoreUpdater(
   >["listRuntimeExternalAuthProfiles"],
   host: {
     applyScopedAuthReadThrough: (store: AuthProfileStore) => AuthProfileStore;
-    getScopedAuthProfileEnv: () => NodeJS.ProcessEnv | undefined;
-    getScopedSharedAuthStore: () => AuthProfileStore | undefined;
-    resolveRuntimeAuthProfileAgentDir: (agentDir?: string) => string | undefined;
-    isEnvOnlyAuthProfileRuntime: () => boolean;
     load: (
       agentDir: string | undefined,
       options: LoadAuthProfileStoreOptions,
@@ -495,12 +574,7 @@ export function createAuthProfileStoreUpdater(
     ) => void;
   },
 ) {
-  const {
-    applyScopedAuthReadThrough,
-    getScopedAuthProfileEnv,
-    getScopedSharedAuthStore,
-    resolveRuntimeAuthProfileAgentDir,
-  } = host;
+  const { applyScopedAuthReadThrough } = host;
   /** Update under the write lock; null on contention or changed inherited read facts. */
   return async function updateAuthProfileStoreWithLock(params: {
     agentDir?: string;
@@ -516,7 +590,7 @@ export function createAuthProfileStoreUpdater(
     ) => boolean;
   }): Promise<AuthProfileStore | null> {
     const agentDir = resolveRuntimeAuthProfileAgentDir(params.agentDir);
-    const envOnly = host.isEnvOnlyAuthProfileRuntime();
+    const envOnly = isEnvOnlyAuthProfileRuntime();
     try {
       if (params.profileId && isUserModelAuthProfileId(params.profileId)) {
         assertPersonalAuthProfileRuntime();
@@ -584,11 +658,7 @@ export function createAuthProfileStoreUpdater(
         options: writeOptions,
         update(prepared, owner) {
           if (!envOnly) {
-            assertAuthProfileMigrationCandidates({
-              databasePath: owner.databasePath,
-              candidates: resolveLegacyAuthProfileSourceCandidates({ agentDir, env: owner.env }),
-              hasCredentials: () => Object.keys(prepared.store.profiles).length > 0,
-            });
+            assertAuthProfileMigrationStateAtDatabasePath(owner.databasePath);
             observeCanonicalAuthProfileCredentials(owner.databasePath, prepared.store.profiles);
           }
           loadedStore = applyScopedAuthReadThrough(prepared.store);
@@ -623,25 +693,9 @@ export function createAuthProfileStoreUpdater(
             },
           };
         },
-        async publish(committed, owner, assertCurrent, nativeCommits, committedIsCurrent) {
-          if (committed) {
-            try {
-              await publishAuthProfileStoreUpdate(
-                owner,
-                committed,
-                assertCurrent,
-                nativeCommits,
-                committedIsCurrent,
-              );
-            } catch (error) {
-              invalidateRuntimeAuthProfileStoreSnapshotsForOwner(owner);
-              reportCommittedInlineAuthFailure(
-                "Auth store committed before publication failed",
-                error,
-              );
-            }
-          }
-        },
+        publish: createAuthProfileStoreUpdatePublisher(
+          "Auth store committed before publication failed",
+        ),
       });
       return loadedStore!;
     } catch (error) {

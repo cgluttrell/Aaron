@@ -1,14 +1,22 @@
 import type { ChildProcess, SendHandle } from "node:child_process";
 import { Socket } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
+import { readRegularFile } from "@openclaw/fs-safe/advanced";
 import { toErrorObject } from "@openclaw/normalization-core/error-coercion";
-import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import type { ReadFilePage } from "../../agents/sessions/tools/read-file-page.js";
+import { throwSettledAggregate } from "../../infra/error-graph-internal.js";
 import { createDeferredCore } from "../../shared/deferred.js";
-import { killProcessTree } from "../kill-tree.js";
-import { spawnWithInheritedOomScore } from "../linux-oom-score.js";
-import { GRACEFUL_CANCEL_TIMEOUT_MS } from "../supervisor/cancellation-policy.js";
-import { hasLiveOwnedProcessGroupMembers } from "../supervisor/service-child-group-ownership.js";
+import { getProcessInstanceStartTime } from "../../shared/pid-alive.js";
+import { spawnWithInheritedOomScore } from "../linux-oom-score-spawn.js";
+import { disposeFailedChild, waitForBrokerChildCompletion } from "./child-completion.js";
+import {
+  drainCurrentBrokerProcessGroup,
+  isBrokerChildGroupAlive,
+  terminateLostBrokerChild,
+  type BrokerChildGroupIdentity,
+} from "./cleanup.js";
 import { serializeExecaError } from "./execa-protocol.js";
-import { startBrokerExeca, type BrokerExecaProcess } from "./execa-worker.js";
+import type { BrokerExecaProcess } from "./execa-worker.js";
 import { createBrokerReceiver } from "./ipc.js";
 import { holdPipeForTransfer, takePipePrefix } from "./pipe.js";
 import {
@@ -17,7 +25,11 @@ import {
   type BrokerRequest,
   type BrokerResponse,
 } from "./protocol.js";
-import type { BrokerResourceRequest, BrokerResourceResponse } from "./resource-protocol.js";
+import type {
+  BrokerBootstrap,
+  BrokerResourceRequest,
+  BrokerResourceResponse,
+} from "./resource-protocol.js";
 import { createBrokerNativeResourceServer } from "./resource-server.js";
 import { createWorkerSender } from "./worker-sender.js";
 
@@ -29,6 +41,11 @@ type Owned = {
   events: BrokerResponse[];
   exited: boolean;
   resultSettled: boolean;
+  closed: Promise<void>;
+  stopping?: Promise<void>;
+  groupIdentity?: BrokerChildGroupIdentity;
+  groupObservation?: Promise<void>;
+  groupGone?: boolean;
   openPipes: Set<number>;
 };
 type Admission = { type: "started"; entry: Owned } | { type: "failed"; execa: BrokerExecaProcess };
@@ -39,6 +56,9 @@ const starting = new Map<number, { canceled?: boolean; signal?: NodeJS.Signals |
 const launchGrants = new Map<number, ReturnType<typeof createDeferredCore<boolean>>>();
 let resources: Awaited<ReturnType<typeof createBrokerNativeResourceServer>> | undefined;
 let startup: "waiting" | "initializing" | "ready" = "waiting";
+let initialization = Promise.resolve();
+const launches = new Set<Promise<void>>();
+const fileReads = new Map<number, { canceled: boolean; controller: AbortController }>();
 
 const sender = createWorkerSender((message, handle, callback) => {
   if (!process.send || !process.connected) {
@@ -60,8 +80,64 @@ function report(
 
 function forget(id: number, entry: Owned): void {
   if (entry.announced && entry.exited && entry.resultSettled && entry.openPipes.size === 0) {
+    if (entry.groupIdentity && !entry.groupGone) {
+      // The command result is complete, but an inherited detached group can
+      // still own descendants. Keep its original identity until group extinction.
+      const identity = entry.groupIdentity;
+      entry.groupObservation ??= (async () => {
+        for (;;) {
+          // Shutdown keeps the entry for stopChild to settle the retained group.
+          if (stopping) {
+            return;
+          }
+          if (!isBrokerChildGroupAlive(identity)) {
+            entry.groupGone = true;
+            owned.delete(id);
+            return;
+          }
+          await delay(50, undefined, { ref: false });
+        }
+      })();
+      void entry.groupObservation.catch(() => {});
+      return;
+    }
     owned.delete(id);
   }
+}
+
+function stopChild(entry: Owned): Promise<void> {
+  return (entry.stopping ??= (async () => {
+    const { child, execa } = entry;
+    if (child.connected) {
+      child.disconnect();
+    }
+    // Arm the group join before cancellation lets the leader exit. A retained
+    // identity also permits cleanup after the command has already closed.
+    const directChildAlive = child.exitCode === null && child.signalCode === null;
+    const groupAlive =
+      !entry.groupGone &&
+      (entry.groupIdentity ? isBrokerChildGroupAlive(entry.groupIdentity) : directChildAlive);
+    const termination =
+      child.pid && groupAlive
+        ? terminateLostBrokerChild(child.pid, entry.detached, entry.groupIdentity)
+        : undefined;
+    void termination?.settled.catch(() => {});
+    if (groupAlive && directChildAlive) {
+      execa?.cancel();
+    }
+    // The host can no longer acknowledge transferred output. Settle both halves
+    // of execa's forwarding pipes before joining its native result.
+    for (const fd of entry.openPipes) {
+      execa?.outputDrained(fd, new Error("Spawn broker is stopping"));
+    }
+    entry.openPipes.clear();
+    for (const stream of execa?.stdio ?? child.stdio ?? []) {
+      stream?.destroy();
+    }
+    await Promise.allSettled([entry.closed, execa?.result]);
+    await termination?.settled;
+    entry.groupGone = true;
+  })());
 }
 
 function shutdown(): void {
@@ -69,75 +145,92 @@ function shutdown(): void {
     return;
   }
   stopping = true;
+  for (const read of fileReads.values()) {
+    read.controller.abort();
+  }
   for (const grant of launchGrants.values()) {
     grant.resolve(false);
   }
   resources?.disconnect();
   sender.close(new Error("Spawn broker parent disconnected"));
   receiver.clear();
-  const terminations: Array<ReturnType<typeof killProcessTree>> = [];
-  for (const entry of owned.values()) {
-    if (entry.child.connected) {
-      entry.child.disconnect();
-    }
-    if (entry.child.pid) {
-      terminations.push(
-        killProcessTree(entry.child.pid, {
-          detached: entry.detached,
-          graceMs: GRACEFUL_CANCEL_TIMEOUT_MS,
-        }),
-      );
-    }
+  const childStops = [...owned.values()].map(stopChild);
+  for (const stopped of childStops) {
+    void stopped.catch(() => {});
   }
-  const signalGroup = (signal: NodeJS.Signals) => {
+  void (async () => {
     try {
-      process.kill(-process.pid, signal);
-    } catch {
-      /* An absent private group needs no signal. */
+      await initialization.catch(() => undefined);
+      await Promise.allSettled(launches);
+      const outcomes = await Promise.allSettled([
+        ...childStops,
+        ...[...owned.values()].map(stopChild),
+        resources?.close(),
+      ]);
+      throwSettledAggregate(outcomes, "Spawn broker native cleanup failed");
+      // Native owners have settled. Only abandoned members of our private group
+      // remain; never signal the broker or tear down its isolate during cleanup.
+      await drainCurrentBrokerProcessGroup();
+    } catch (error) {
+      process.exitCode = 1;
+      process.stderr.write("Spawn broker cleanup failed: " + String(error) + "\n");
+    } finally {
+      process.stdin.destroy();
+      if (process.connected) {
+        process.disconnect?.();
+      }
     }
-  };
-  const finish = () => {
-    // Killing our own group must not cancel the timers for detached children.
-    for (const termination of terminations) {
-      termination?.force();
-    }
-    signalGroup("SIGKILL");
-    process.exit(0);
-  };
-  signalGroup("SIGTERM");
-  if (
-    owned.size === 0 &&
-    starting.size === 0 &&
-    !resources?.size &&
-    hasLiveOwnedProcessGroupMembers() === false
-  ) {
-    finish();
-    return;
-  }
-  setTimeout(finish, GRACEFUL_CANCEL_TIMEOUT_MS + 250);
+  })();
 }
 
-function disposeFailedChild(child: ChildProcess | undefined): void {
-  if (!child) {
-    return;
-  }
-  // Setup can fail before Node emits its queued spawn error.
-  child.once("error", () => {});
-  if (child.pid) {
-    child.kill("SIGKILL");
-  }
-  if (child.connected) {
-    child.disconnect();
-  }
-  for (const stream of child.stdio ?? []) {
-    stream?.destroy();
+async function readFile(message: Extract<BrokerRequest, { type: "read-file" }>): Promise<void> {
+  const pending = { canceled: false, controller: new AbortController() };
+  try {
+    // Resource brokers can hold SQLite locks; only the command broker is a safe reader.
+    if (resources || owned.size + starting.size + fileReads.size >= 256) {
+      throw new SpawnBrokerError("Spawn broker cannot admit a raw file read");
+    }
+    fileReads.set(message.id, pending);
+    let page: ReadFilePage | undefined;
+    if (message.page) {
+      const { captureReadFilePage } = await import("../../agents/sessions/tools/read-file-page.js");
+      page = await captureReadFilePage(message.filePath, message.page, pending.controller.signal);
+    } else {
+      const { buffer } = await readRegularFile({ filePath: message.filePath });
+      // Bound IPC messages while preserving the existing complete-byte read.
+      for (let offset = 0; offset < buffer.length; offset += 512 * 1024) {
+        if (stopping || pending.canceled) {
+          return;
+        }
+        await report({
+          type: "file-read-chunk",
+          id: message.id,
+          bytes: buffer.subarray(offset, offset + 512 * 1024),
+        });
+      }
+    }
+    if (!stopping && !pending.canceled) {
+      await report({ type: "file-read-result", id: message.id, page });
+    }
+  } catch (error) {
+    if (!stopping && !pending.canceled) {
+      const failure = toErrorObject(error, "File read failed");
+      await report({
+        type: "file-read-result",
+        id: message.id,
+        error: failure,
+        code: serializeBrokerError(failure).code,
+      });
+    }
+  } finally {
+    fileReads.delete(message.id);
   }
 }
 
 async function launch(
   message: Extract<BrokerRequest, { type: "spawn" | "prepare-spawn" | "spawn-execa" }>,
 ): Promise<void> {
-  if (stopping || owned.size + starting.size + (resources?.size ?? 0) >= 256) {
+  if (stopping || owned.size + starting.size + fileReads.size + (resources?.size ?? 0) >= 256) {
     const error = new SpawnBrokerError("Spawn broker request capacity exceeded");
     // The ordered failed-admission result proves no native work was started.
     // No command metadata exists because this guard precedes spawn preparation.
@@ -171,6 +264,11 @@ async function launch(
   const pending: { canceled?: boolean; signal?: NodeJS.Signals | number } = {};
   starting.set(message.id, pending);
   let spawnedChild: ChildProcess | undefined;
+  let spawnedClose: Promise<void> | undefined;
+  let spawnedGroupIdentity: BrokerChildGroupIdentity | undefined;
+  const detached =
+    message.options.detached === true ||
+    (message.type === "spawn-execa" && message.options.killDescendants === true);
   const assertActive = () => {
     // Ordinary queued commands still settle cancellation through their native process result.
     if (
@@ -199,10 +297,12 @@ async function launch(
           launchGrants.delete(message.id);
         }
       }
-      const execa =
-        message.type === "spawn-execa"
-          ? await startBrokerExeca(message.argv, message.options, assertActive)
-          : undefined;
+      let execa: BrokerExecaProcess | undefined;
+      if (message.type === "spawn-execa") {
+        const { startBrokerExeca } = await import("./execa-worker.js");
+        assertActive();
+        execa = await startBrokerExeca(message.argv, message.options, assertActive);
+      }
       const child =
         execa?.child ??
         (message.type !== "spawn-execa"
@@ -212,12 +312,20 @@ async function launch(
       if (!child) {
         throw new Error("Spawn broker command did not start");
       }
+      spawnedClose = waitForBrokerChildCompletion(child);
+      if (detached && child.pid && process.platform !== "win32") {
+        spawnedGroupIdentity = {
+          pid: child.pid,
+          startedAt: execa
+            ? (execa.groupStartedAt ?? null)
+            : getProcessInstanceStartTime(child.pid),
+          isLeaderAlive: () => child.exitCode === null && child.signalCode === null,
+        };
+      }
       if (!execa) {
         // EMFILE/ENFILE can return before stdio exists; Node still owns error and close.
         if (child.stdio === undefined) {
-          const closed = new Promise<void>((resolve) => {
-            child.once("close", () => resolve());
-          });
+          const closed = spawnedClose;
           const error = await new Promise<Error>((resolve) => {
             child.once("error", resolve);
           });
@@ -239,14 +347,14 @@ async function launch(
       }
       const current: Owned = {
         child,
-        detached:
-          message.options.detached === true ||
-          (message.type === "spawn-execa" && message.options.killDescendants === true),
+        detached,
+        ...(spawnedGroupIdentity ? { groupIdentity: spawnedGroupIdentity } : {}),
         execa,
         announced: false,
         events: [],
         exited: false,
         resultSettled: !execa,
+        closed: spawnedClose,
         openPipes: new Set(
           (execa?.stdio ?? child.stdio).flatMap((stream, fd) =>
             stream instanceof Socket ? [fd] : [],
@@ -278,7 +386,7 @@ async function launch(
       );
       child.once("disconnect", () => event({ type: "disconnect", id: message.id }));
       child.once("exit", (code, signal) => event({ type: "exit", id: message.id, code, signal }));
-      child.once("close", () => {
+      void spawnedClose.then(() => {
         event({ type: "closed", id: message.id });
         current.exited = true;
         forget(message.id, current);
@@ -329,15 +437,7 @@ async function launch(
     const current = admission.entry;
     const { child, execa } = current;
     if (stopping) {
-      if (child.connected) {
-        child.disconnect();
-      }
-      if (child.pid) {
-        killProcessTree(child.pid, {
-          detached: current.detached,
-          graceMs: GRACEFUL_CANCEL_TIMEOUT_MS,
-        });
-      }
+      await stopChild(current);
       return;
     }
     const streams = execa?.stdio ?? child.stdio;
@@ -377,7 +477,18 @@ async function launch(
     current.announced = true;
     forget(message.id, current);
   } catch (error) {
-    disposeFailedChild(spawnedChild);
+    const current = owned.get(message.id);
+    if (current) {
+      await stopChild(current);
+    } else {
+      const termination = spawnedGroupIdentity
+        ? terminateLostBrokerChild(spawnedGroupIdentity.pid, true, spawnedGroupIdentity)
+        : undefined;
+      void termination?.settled.catch(() => {});
+      disposeFailedChild(spawnedChild);
+      await spawnedClose;
+      await termination?.settled;
+    }
     owned.delete(message.id);
     if (!stopping) {
       await report({
@@ -403,9 +514,17 @@ const onSupervisorSignal = () => {
 process.on("SIGTERM", onSupervisorSignal);
 process.on("SIGINT", onSupervisorSignal);
 process.on("message", (raw: unknown, handle: SendHandle) => {
+  if (stopping) {
+    if (handle instanceof Socket) {
+      handle.destroy();
+    }
+    return;
+  }
   if (startup === "waiting") {
     startup = "initializing";
-    void initialize(raw).catch(shutdown);
+    // SAFETY: The version-matched spawning host owns this private bootstrap channel.
+    initialization = initialize(raw as BrokerBootstrap);
+    void initialization.catch(shutdown);
     return;
   }
   if (startup !== "ready") {
@@ -439,12 +558,28 @@ process.on("message", (raw: unknown, handle: SendHandle) => {
     sender.acknowledge(message.id, message.fd);
     return;
   }
+  if (message.type === "cancel-read-file") {
+    const read = fileReads.get(message.id);
+    if (read) {
+      read.canceled = true;
+      read.controller.abort();
+    }
+    return;
+  }
+  if (message.type === "read-file") {
+    const reading = readFile(message).catch(shutdown);
+    launches.add(reading);
+    void reading.finally(() => launches.delete(reading));
+    return;
+  }
   if (
     message.type === "spawn" ||
     message.type === "prepare-spawn" ||
     message.type === "spawn-execa"
   ) {
-    void launch(message).catch(shutdown);
+    const launched = launch(message).catch(shutdown);
+    launches.add(launched);
+    void launched.finally(() => launches.delete(launched));
     return;
   }
   if (
@@ -511,34 +646,28 @@ process.on("message", (raw: unknown, handle: SendHandle) => {
     }
   }
 });
-async function initialize(raw: unknown): Promise<void> {
-  if (!isRecord(raw) || raw.type !== "bootstrap") {
-    throw new Error("Invalid spawn broker bootstrap");
-  }
+async function initialize(bootstrap: BrokerBootstrap): Promise<void> {
   if (stopping || !process.connected) {
     return;
   }
-  if (raw.nativeResource !== undefined) {
-    const authority = raw.nativeResource;
-    if (
-      !isRecord(authority) ||
-      typeof authority.endpoint !== "string" ||
-      !authority.endpoint ||
-      typeof authority.secret !== "string" ||
-      !authority.secret ||
-      typeof authority.generation !== "number" ||
-      !Number.isSafeInteger(authority.generation) ||
-      authority.generation < 0
-    ) {
-      throw new Error("Invalid native resource bootstrap authority");
+  if (bootstrap.nativeResource) {
+    const authority = bootstrap.nativeResource;
+    try {
+      resources = await createBrokerNativeResourceServer({
+        endpoint: authority.endpoint,
+        directory: authority.directory,
+        secret: authority.secret,
+        generation: authority.generation,
+        reportParent: report,
+        canAdmit: () => !stopping && owned.size + starting.size + (resources?.size ?? 0) < 256,
+      });
+    } catch (error) {
+      await report({
+        type: "startup-failed",
+        error: serializeBrokerError(toErrorObject(error, "Native resource server startup failed")),
+      }).catch(() => {});
+      throw error;
     }
-    resources = await createBrokerNativeResourceServer({
-      endpoint: authority.endpoint,
-      secret: authority.secret,
-      generation: authority.generation,
-      reportParent: report,
-      canAdmit: () => !stopping && owned.size + starting.size + (resources?.size ?? 0) < 256,
-    });
     if (stopping) {
       resources.disconnect();
       return;

@@ -6,11 +6,6 @@ const HTTP_DATE_MONTH_INDEX = new Map(
 const HTTP_DATE_SHORT_WEEKDAY_INDEX = new Map(
   ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((weekday, index) => [weekday, index]),
 );
-const HTTP_DATE_LONG_WEEKDAY_INDEX = new Map(
-  ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map(
-    (weekday, index) => [weekday, index],
-  ),
-);
 
 const IMF_FIXDATE_RE =
   /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
@@ -41,31 +36,78 @@ function ownDataValue(value: unknown, key: string): unknown {
     : undefined;
 }
 
+// OpenAI and Anthropic publish each bucket's remaining capacity and full-refill time.
+const QUOTA_RESET_HEADERS = [
+  ...["tokens", "requests", "project-tokens"].map((dimension) => ({
+    remaining: `x-ratelimit-remaining-${dimension}`,
+    reset: `x-ratelimit-reset-${dimension}`,
+    parseResetSeconds: parseQuotaResetSeconds,
+  })),
+  ...["requests", "tokens", "input-tokens", "output-tokens"].map((dimension) => ({
+    remaining: `anthropic-ratelimit-${dimension}-remaining`,
+    reset: `anthropic-ratelimit-${dimension}-reset`,
+    parseResetSeconds: parseRfc3339ResetSeconds,
+  })),
+];
+const TIMING_HEADER_NAMES = new Set([
+  "retry-after",
+  "retry-after-ms",
+  ...QUOTA_RESET_HEADERS.flatMap(({ remaining, reset }) => [remaining, reset]),
+]);
+
+/**
+ * Provider retry timing split by authority: an explicit instruction for this request
+ * (Retry-After, retry-after-ms) versus an exhausted bucket's full-refill time.
+ */
+export type RetryAfterTiming = { explicitSeconds?: number; resetSeconds?: number };
+
+function maxDefined(...values: Array<number | undefined>): number | undefined {
+  let floor: number | undefined;
+  for (const value of values) {
+    if (value !== undefined) {
+      floor = Math.max(floor ?? 0, value);
+    }
+  }
+  return floor;
+}
+
 /** Reads only retry timing metadata, without invoking provider getters or serialization hooks. */
 export function parseRetryAfterHeadersSeconds(
   headers: unknown,
   nowMs = Date.now(),
+  status?: number,
 ): number | undefined {
+  const timing = parseRetryAfterHeadersTiming(headers, nowMs, status);
+  return timing?.explicitSeconds ?? timing?.resetSeconds;
+}
+
+/** Header timing with explicit retry instructions kept apart from bucket refills. */
+export function parseRetryAfterHeadersTiming(
+  headers: unknown,
+  nowMs = Date.now(),
+  status?: number,
+): RetryAfterTiming | undefined {
   if (!headers || typeof headers !== "object") {
     return undefined;
   }
   try {
     let entries: Array<[string, unknown]>;
     try {
-      entries = ["retry-after", "retry-after-ms"].map<[string, unknown]>((key) => [
+      entries = [...TIMING_HEADER_NAMES].map<[string, unknown]>((key) => [
         key,
         Headers.prototype.get.call(headers, key),
       ]);
     } catch {
       entries = Object.getOwnPropertyNames(headers).flatMap<[string, unknown]>((key) => {
         const name = key.toLowerCase();
-        return name === "retry-after" || name === "retry-after-ms"
-          ? [[name, ownDataValue(headers, key)]]
-          : [];
+        return TIMING_HEADER_NAMES.has(name) ? [[name, ownDataValue(headers, key)]] : [];
       });
     }
     let floor: number | undefined;
     for (const [key, value] of entries) {
+      if (key !== "retry-after" && key !== "retry-after-ms") {
+        continue;
+      }
       const text =
         typeof value === "string" ? value.trim() : typeof value === "number" ? String(value) : "";
       const milliseconds = key === "retry-after-ms";
@@ -87,10 +129,65 @@ export function parseRetryAfterHeadersSeconds(
         floor = Math.max(floor ?? 0, seconds);
       }
     }
-    return floor;
+    // Reset headers describe a full quota refill. Callers apply them only without an
+    // explicit instruction, and only for a rejected request whose bucket is exhausted.
+    let resetFloor: number | undefined;
+    if (status === 429) {
+      const values = new Map(entries);
+      for (const {
+        remaining: remainingKey,
+        reset: resetKey,
+        parseResetSeconds,
+      } of QUOTA_RESET_HEADERS) {
+        const remaining = values.get(remainingKey);
+        const numericRemaining =
+          typeof remaining === "number"
+            ? remaining
+            : typeof remaining === "string" && /^-?\d+(?:\.\d+)?$/.test(remaining.trim())
+              ? Number(remaining)
+              : Number.NaN;
+        if (!Number.isFinite(numericRemaining) || numericRemaining > 0) {
+          continue;
+        }
+        const reset = values.get(resetKey);
+        const seconds = typeof reset === "string" ? parseResetSeconds(reset, nowMs) : undefined;
+        resetFloor = maxDefined(resetFloor, seconds);
+      }
+    }
+    return floor === undefined && resetFloor === undefined
+      ? undefined
+      : {
+          ...(floor === undefined ? {} : { explicitSeconds: floor }),
+          ...(resetFloor === undefined ? {} : { resetSeconds: resetFloor }),
+        };
   } catch {
     return undefined;
   }
+}
+
+/** Anthropic reports bucket resets as RFC 3339 instants. */
+function parseRfc3339ResetSeconds(value: string, nowMs: number): number | undefined {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
+    return undefined;
+  }
+  const resetAtMs = Date.parse(value);
+  return Number.isFinite(resetAtMs) ? Math.max(0, (resetAtMs - nowMs) / 1000) : undefined;
+}
+
+function parseQuotaResetSeconds(value: string): number | undefined {
+  if (!/^(?:\d+(?:\.\d+)?(?:ms|s|m|h))+$/.test(value)) {
+    return undefined;
+  }
+  const scales: Record<string, number> = { ms: 0.001, s: 1, m: 60, h: 3600 };
+  let seconds = 0;
+  for (const match of value.matchAll(/(\d+(?:\.\d+)?)(ms|s|m|h)/g)) {
+    const scale = scales[match[2] ?? ""];
+    if (scale === undefined) {
+      return undefined;
+    }
+    seconds += Number(match[1]) * scale;
+  }
+  return Number.isFinite(seconds) && seconds <= Number.MAX_SAFE_INTEGER ? seconds : Infinity;
 }
 
 /** SDK errors carry native response headers separately from their error body. */
@@ -98,28 +195,44 @@ export function parseRetryAfterErrorSeconds(
   error: unknown,
   nowMs = Date.now(),
 ): number | undefined {
+  const timing = parseRetryAfterErrorTiming(error, nowMs);
+  return timing?.explicitSeconds ?? timing?.resetSeconds;
+}
+
+/** Header timing from an SDK error and its response, merged per authority. */
+export function parseRetryAfterErrorTiming(
+  error: unknown,
+  nowMs = Date.now(),
+): RetryAfterTiming | undefined {
   try {
-    const direct = parseRetryAfterHeadersSeconds(ownDataValue(error, "headers"), nowMs);
-    const response = parseRetryAfterHeadersSeconds(
-      ownDataValue(ownDataValue(error, "response"), "headers"),
+    const status = ownDataValue(error, "status") ?? ownDataValue(error, "statusCode");
+    const response = ownDataValue(error, "response");
+    const responseStatus = ownDataValue(response, "status") ?? ownDataValue(response, "statusCode");
+    const direct = parseRetryAfterHeadersTiming(
+      ownDataValue(error, "headers"),
       nowMs,
+      typeof status === "number" ? status : undefined,
     );
-    return direct === undefined && response === undefined
+    const responseTiming = parseRetryAfterHeadersTiming(
+      ownDataValue(response, "headers"),
+      nowMs,
+      typeof responseStatus === "number"
+        ? responseStatus
+        : typeof status === "number"
+          ? status
+          : undefined,
+    );
+    const explicitSeconds = maxDefined(direct?.explicitSeconds, responseTiming?.explicitSeconds);
+    const resetSeconds = maxDefined(direct?.resetSeconds, responseTiming?.resetSeconds);
+    return explicitSeconds === undefined && resetSeconds === undefined
       ? undefined
-      : Math.max(direct ?? 0, response ?? 0);
+      : {
+          ...(explicitSeconds === undefined ? {} : { explicitSeconds }),
+          ...(resetSeconds === undefined ? {} : { resetSeconds }),
+        };
   } catch {
     return undefined;
   }
-}
-
-function maxDefined(...values: Array<number | undefined>): number | undefined {
-  let floor: number | undefined;
-  for (const value of values) {
-    if (value !== undefined) {
-      floor = Math.max(floor ?? 0, value);
-    }
-  }
-  return floor;
 }
 
 /** Provider prose such as "Please try again in 6s", "retry in 32s" or "Retry-After: 7". */
@@ -163,6 +276,19 @@ export function parseRetryAfterTextSeconds(
   }
   const retryAtMs = parseRetryAfterHttpDateMs(valueText, nowMs);
   return retryAtMs === undefined ? undefined : Math.max(0, (retryAtMs - nowMs) / MS_PER_SECOND);
+}
+
+/** Whether text carries an explicit retry instruction that parseRetryAfterTextSeconds accepts. */
+export function hasExplicitRetryText(text: unknown, nowMs = Date.now()): boolean {
+  if (typeof text !== "string" || !text) {
+    return false;
+  }
+  for (const match of text.matchAll(new RegExp(RETRY_AFTER_TEXT_RE, "gi"))) {
+    if (parseRetryAfterTextSeconds(match[1]?.trim() ?? "", nowMs) !== undefined) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Only google.rpc.RetryInfo defines retryDelay; protobuf Duration JSON is decimal seconds.
@@ -235,6 +361,41 @@ export function parseGoogleRetryDelaySeconds(value: unknown): number | undefined
   }
 }
 
+/**
+ * Retry time for one thrown provider error, before any lossy projection.
+ * Explicit instructions (Retry-After headers, Google RetryInfo) win; prose timing is left
+ * for text consumers; an exhausted-bucket refill applies only when neither is present.
+ */
+export function resolveProviderErrorRetrySeconds(
+  error: unknown,
+  nowMs = Date.now(),
+): number | undefined {
+  try {
+    const timing = parseRetryAfterErrorTiming(error, nowMs);
+    const explicitSeconds = maxDefined(
+      timing?.explicitSeconds,
+      parseGoogleRetryDelaySeconds(error),
+    );
+    if (explicitSeconds !== undefined || timing?.resetSeconds === undefined) {
+      return explicitSeconds;
+    }
+    const response = ownDataValue(error, "response");
+    const textSources = [
+      ownDataValue(error, "message"),
+      ownDataValue(error, "errorBody"),
+      ownDataValue(error, "body"),
+      ownDataValue(response, "body"),
+      ownDataValue(response, "data"),
+      ownDataValue(ownDataValue(error, "error"), "message"),
+    ];
+    return textSources.some((source) => hasExplicitRetryText(source, nowMs))
+      ? undefined
+      : timing.resetSeconds;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Round leap seconds forward for Retry-After so an unrepresentable instant cannot retry early. */
 export function parseRetryAfterHttpDateMs(value: string, nowMs = Date.now()): number | undefined {
   return parseHttpDateInstant(value, nowMs)?.timestampMs;
@@ -245,36 +406,34 @@ export function parseHttpDateInstant(
   value: string,
   nowMs = Date.now(),
 ): HttpDateInstant | undefined {
-  const imfFixdate = IMF_FIXDATE_RE.exec(value);
-  if (imfFixdate) {
-    return parseHttpDateComponents({
-      weekday: HTTP_DATE_SHORT_WEEKDAY_INDEX.get(imfFixdate[1] ?? ""),
-      year: Number.parseInt(imfFixdate[4] ?? "", 10),
-      month: HTTP_DATE_MONTH_INDEX.get(imfFixdate[3] ?? ""),
-      day: Number.parseInt(imfFixdate[2] ?? "", 10),
-      hours: Number.parseInt(imfFixdate[5] ?? "", 10),
-      minutes: Number.parseInt(imfFixdate[6] ?? "", 10),
-      seconds: Number.parseInt(imfFixdate[7] ?? "", 10),
-    });
+  let fields: readonly (string | undefined)[] | undefined = (
+    IMF_FIXDATE_RE.exec(value) ?? OBSOLETE_RFC850_DATE_RE.exec(value)
+  )?.slice(1);
+  if (!fields) {
+    const asctimeDate = OBSOLETE_ASCTIME_DATE_RE.exec(value);
+    if (!asctimeDate) {
+      return undefined;
+    }
+    const [, weekday, month, day, hours, minutes, seconds, year] = asctimeDate;
+    fields = [weekday, day, month, year, hours, minutes, seconds];
   }
-
-  const rfc850Date = OBSOLETE_RFC850_DATE_RE.exec(value);
-  if (rfc850Date) {
+  const [weekday, day, month, year, hours, minutes, seconds] = fields;
+  const components: HttpDateComponents = {
+    weekday: HTTP_DATE_SHORT_WEEKDAY_INDEX.get((weekday ?? "").slice(0, 3)),
+    year: Number.parseInt(year ?? "", 10),
+    month: HTTP_DATE_MONTH_INDEX.get(month ?? ""),
+    day: Number.parseInt(day ?? "", 10),
+    hours: Number.parseInt(hours ?? "", 10),
+    minutes: Number.parseInt(minutes ?? "", 10),
+    seconds: Number.parseInt(seconds ?? "", 10),
+  };
+  if (year?.length === 2) {
     const now = new Date(nowMs);
     if (Number.isNaN(now.getTime())) {
       return undefined;
     }
-    const shortYear = Number.parseInt(rfc850Date[4] ?? "", 10);
-    const candidateYear = Math.floor(now.getUTCFullYear() / 100) * 100 + shortYear;
-    const components = {
-      weekday: HTTP_DATE_LONG_WEEKDAY_INDEX.get(rfc850Date[1] ?? ""),
-      month: HTTP_DATE_MONTH_INDEX.get(rfc850Date[3] ?? ""),
-      day: Number.parseInt(rfc850Date[2] ?? "", 10),
-      hours: Number.parseInt(rfc850Date[5] ?? "", 10),
-      minutes: Number.parseInt(rfc850Date[6] ?? "", 10),
-      seconds: Number.parseInt(rfc850Date[7] ?? "", 10),
-    };
-    const candidate = parseHttpDateCalendarMs({ year: candidateYear, ...components });
+    components.year += Math.floor(now.getUTCFullYear() / 100) * 100;
+    const candidate = parseHttpDateCalendarMs(components);
     if (candidate === undefined) {
       return undefined;
     }
@@ -289,24 +448,11 @@ export function parseHttpDateInstant(
       now.getUTCSeconds(),
       now.getUTCMilliseconds(),
     );
-    const resolvedYear = candidate > fiftyYearsFromNow ? candidateYear - 100 : candidateYear;
-    return parseHttpDateComponents({ year: resolvedYear, ...components });
+    if (candidate > fiftyYearsFromNow) {
+      components.year -= 100;
+    }
   }
-
-  const asctimeDate = OBSOLETE_ASCTIME_DATE_RE.exec(value);
-  if (asctimeDate) {
-    return parseHttpDateComponents({
-      weekday: HTTP_DATE_SHORT_WEEKDAY_INDEX.get(asctimeDate[1] ?? ""),
-      year: Number.parseInt(asctimeDate[7] ?? "", 10),
-      month: HTTP_DATE_MONTH_INDEX.get(asctimeDate[2] ?? ""),
-      day: Number.parseInt((asctimeDate[3] ?? "").trim(), 10),
-      hours: Number.parseInt(asctimeDate[4] ?? "", 10),
-      minutes: Number.parseInt(asctimeDate[5] ?? "", 10),
-      seconds: Number.parseInt(asctimeDate[6] ?? "", 10),
-    });
-  }
-
-  return undefined;
+  return parseHttpDateComponents(components);
 }
 
 function parseHttpDateComponents(components: HttpDateComponents): HttpDateInstant | undefined {
@@ -326,23 +472,8 @@ function parseHttpDateCalendarMs(
   components: Omit<HttpDateComponents, "weekday">,
 ): number | undefined {
   const { year, month, day, hours, minutes, seconds } = components;
-  if (
-    month === undefined ||
-    !Number.isInteger(year) ||
-    year < 1900 ||
-    !Number.isInteger(day) ||
-    day < 1 ||
-    day > 31 ||
-    !Number.isInteger(hours) ||
-    hours < 0 ||
-    hours > 23 ||
-    !Number.isInteger(minutes) ||
-    minutes < 0 ||
-    minutes > 59 ||
-    !Number.isInteger(seconds) ||
-    seconds < 0 ||
-    seconds > 60
-  ) {
+  // Grammar supplies decimal integers; the UTC round trip rejects calendar overflow.
+  if (month === undefined || year < 1900 || seconds > 60) {
     return undefined;
   }
 

@@ -34,6 +34,7 @@ Symptom-first checks for a Telegram bot that is not behaving.
 
     - Authorize your sender identity (pairing and/or numeric `allowFrom`); command authorization still applies even when group policy is `open`.
     - `setMyCommands failed` with `BOT_COMMANDS_TOO_MUCH` means the native menu has too many entries; reduce plugin/skill/custom commands or disable native menus.
+    - If logs say a session is archived, restore that session before sending a native command such as `/status`. Native commands do not restore archived sessions; their archive rejection is recorded as a failed inbound event rather than retried.
     - `deleteMyCommands` / `setMyCommands` startup calls and `sendChatAction` typing calls are bounded and retry once through Telegram's transport fallback on request timeout. Persistent network/fetch errors usually mean DNS/HTTPS to `api.telegram.org` is unreachable.
 
   </Accordion>
@@ -61,6 +62,26 @@ Symptom-first checks for a Telegram bot that is not behaving.
 
   </Accordion>
 
+  <Accordion title="A final reply fails during a network interruption or restart">
+
+    OpenClaw resends an ordinary text or rich-text final reply once after an
+    ambiguous network failure, or after the Gateway stopped while the send was
+    in flight. Recovery sends the saved reply; it does not run the model or
+    repeat completed tools. A delivery notice appears only if the resend also
+    fails or is interrupted.
+
+    Telegram does not provide an idempotency key or chat-history lookup for
+    these sends. If the original reply arrived but its acknowledgment was lost,
+    the retry can produce a duplicate. This tradeoff applies only to final text
+    without known accepted chunks. Media, interactive payloads, and
+    tool-initiated message actions are not blindly replayed.
+
+    Gateway logs include available transport error codes and system calls.
+    A generic `Network request ... failed` message alone does not show whether
+    Telegram received the request.
+
+  </Accordion>
+
   <Accordion title="Polling or network instability">
 
     The `Node 22+` references below describe Node networking behavior, not OpenClaw's
@@ -72,6 +93,7 @@ Symptom-first checks for a Telegram bot that is not behaving.
     - During polling startup, OpenClaw reuses the successful startup `getMe` check for grammY so the runner does not need a second `getMe` before the first `getUpdates`.
     - If `deleteWebhook` fails with a transient network error during polling startup, OpenClaw continues into long polling instead of making another pre-poll control-plane call. A still-active webhook then surfaces as a `getUpdates` conflict; OpenClaw rebuilds the transport and retries webhook cleanup.
     - `Polling stall detected` in logs means OpenClaw restarts polling and rebuilds the transport after 120 seconds without completed long-poll liveness by default.
+    - If Bun logs `failed to persist update offset ... Telegram runtime not initialized`, update OpenClaw. Clearing the checkpoint can replay updates that were already received.
     - `openclaw channels status --probe` and `openclaw doctor` warn when a running polling account has not completed `getUpdates` after startup grace, a running webhook account has not completed `setWebhook` after startup grace, or the last successful polling transport activity is stale.
     - Telegram honors process proxy env for Bot API transport: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and lowercase variants. `NO_PROXY` / `no_proxy` can still bypass `api.telegram.org`.
     - If `OPENCLAW_PROXY_URL` is set for a service environment and no standard proxy env is present, Telegram uses that URL for Bot API transport too.

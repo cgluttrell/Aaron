@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { isAgentRunRestartAbortReason } from "../../agents/run-termination.js";
 import { CronService } from "../../cron/service.js";
+import { getSuspensionVisibleCronTaskRunCount } from "../../cron/service/active-run-cancellation.js";
 import { GatewayConnectionWork } from "../../gateway/server-connection-work.js";
 import { drainGatewayCron } from "../../gateway/server-cron-drain.js";
 import { runGatewayCloseSteps } from "../../gateway/server-shutdown.js";
@@ -22,7 +23,9 @@ const cleanupMayFinish = createDeferredCore();
 let starts = 0;
 process.on("message", (message) => {
   if (message === "inspect") {
-    trace(`held:starts=${starts}:pending=${connectionWork.hasPendingWork}`);
+    trace(
+      `held:starts=${starts}:connectionPending=${connectionWork.hasPendingWork}:cronPending=${getSuspensionVisibleCronTaskRunCount()}`,
+    );
   } else if (message === "release") {
     cleanupMayFinish.resolve();
   }
@@ -35,10 +38,6 @@ const cron = new CronService({
   defaultAgentId: "main",
   log: { info() {}, warn() {}, error() {}, debug() {} },
   enqueueSystemEvent() {},
-  requestHeartbeat() {},
-  // This fixture proves restart draining, not cgroup admission. Keep its synthetic
-  // cron run admitted even when the shared CI host is under memory pressure.
-  dispatchPressureGuard: () => ({ status: "allow", reason: "below_threshold" }),
   runIsolatedAgentJob: ({ abortSignal, onExecutionStarted }) =>
     trackAsyncWork(async () => {
       assert(abortSignal);
@@ -46,23 +45,17 @@ const cron = new CronService({
       abortSignal.addEventListener("abort", () => cancelled.resolve(), { once: true });
       onExecutionStarted?.();
       coreStarted.resolve();
-      trace("cron-started");
-      if (!force) {
-        await cancelled.promise;
-        assert(isAgentRunRestartAbortReason(abortSignal.reason));
-        trace("cron-cancelled:restart");
-      }
+      await cancelled.promise;
+      assert(isAgentRunRestartAbortReason(abortSignal.reason));
+      trace("cron-cancelled:restart");
       await cleanupMayFinish.promise;
-      if (force) {
-        assert(!abortSignal.aborted, "force restart cancelled admitted work before its budget");
-      }
       await fs.writeFile(path.join(root, "cleanup.txt"), "settled\n");
       trace("cron-cleanup-settled");
       return { status: "ok" as const, summary: "settled" };
     }),
 });
 
-await runGatewayLoop({
+const code = await runGatewayLoop({
   ownsProcessLifecycle: true,
   start: async () => {
     starts += 1;
@@ -113,21 +106,14 @@ await runGatewayLoop({
               settlements: [cron.waitForIdle()],
               logger: { warn: (...args) => assert.fail(JSON.stringify(args)) },
             });
+            assert.equal(getSuspensionVisibleCronTaskRunCount(), 0);
             trace("close-completed");
           },
-          onError: (message) => {
-            throw new Error(message);
-          },
+          onError: (message) => assert.fail(message),
         });
       },
     };
   },
-  runtime: {
-    log() {},
-    error: console.error,
-    exit: (code) => {
-      trace(`exit:${code}`);
-      process.exit(code);
-    },
-  },
 });
+process.disconnect?.();
+process.exitCode = code;

@@ -48,12 +48,7 @@ import {
 import { remoteSourceBootstrap } from "./crabbox-source-receiver.mts";
 import { preserveCrabboxArtifacts } from "./crabbox-staging-artifacts.mts";
 import { captureClaimNamespace } from "./crabbox-staging-claims.mts";
-import {
-  createStaging,
-  discoverStaging,
-  recoverDiscoveredStaging,
-  type StagingHandle,
-} from "./crabbox-staging.mts";
+import { createStaging, type StagingHandle } from "./crabbox-staging.mts";
 import {
   canonicalProviderName,
   isProviderAdvertised,
@@ -64,6 +59,11 @@ import {
   hasUnjoinedWork,
   loadManagedChildSpawner,
 } from "./lib/managed-child-process.mts";
+import {
+  claimManagedCleanup,
+  failManagedCleanup,
+  ManagedCleanupCancelled,
+} from "./lib/managed-cleanup-handoff.mts";
 import {
   prepareTestboxLeaseFreshness,
   recordTestboxLeaseFreshness,
@@ -318,7 +318,7 @@ const jsRuntimeEntrypoints = new Set([
 ]);
 const awsMacosCorepackEntrypoints = new Set(["pnpm", "yarn", "corepack"]);
 const awsMacosBunEntrypoints = new Set(["bun", "bunx"]);
-const awsMacosBunVersion = "1.4.2";
+const awsMacosBunVersion = "1.4.4";
 const awsMacosSwiftEntrypoints = new Set(["swift", "xcodebuild"]);
 const awsMacosSwiftScriptTargets = new Set([
   "mac:package",
@@ -1310,9 +1310,6 @@ function restoreTemporaryLeaseClaimPath(claimPath: string) {
       encoding: "utf8",
       mode: 0o600,
     });
-    if (readFileSync(claimPath, "utf8") !== original) {
-      return;
-    }
     renameSync(temporaryPath, claimPath);
   } finally {
     rmSync(temporaryPath, { force: true });
@@ -3917,13 +3914,8 @@ if (canonicalProvider === "blacksmith-testbox") {
     : envProviderLocal
       ? "from CRABBOX_PROVIDER"
       : "from config";
-  const fallback = commandProviderValue
-    ? "rerun without --provider to use .crabbox.yaml"
-    : envProviderLocal
-      ? "unset CRABBOX_PROVIDER to use .crabbox.yaml"
-      : "pass another --provider to override it";
   console.error(
-    `[crabbox] provider=blacksmith-testbox ${source}; if Testbox is queued or down, ${fallback}`,
+    `[crabbox] provider=blacksmith-testbox ${source}; if queued or unavailable, stop this task's allocation and use PR CI or a safe local scope. Keep platform-specific proof pending; do not chain providers.`,
   );
   console.error(
     "[crabbox] delegated Testbox proof uses the wrapper exitCode and timing JSON; the linked Actions run can show cancelled during external lease cleanup",
@@ -4007,55 +3999,6 @@ for (const signal of signalExitCodes.keys()) {
   });
 }
 process.once("exit", cleanupOnce);
-
-function transfersSource(commandArgs: string[]) {
-  if (
-    hasOption(commandArgs, "--help") ||
-    hasOption(commandArgs, "-h") ||
-    hasOption(commandArgs, "--dry-run") ||
-    hasOption(commandArgs, "--no-sync")
-  ) {
-    return false;
-  }
-  const [command, operation] = commandArgs;
-  if (["run", "watch", "shard"].includes(command ?? "")) {
-    return true;
-  }
-  if ((command === "job" || command === "bench") && operation === "run") {
-    return true;
-  }
-  if (command === "capsule" && operation === "replay") {
-    return true;
-  }
-  if (command === "checkpoint" && operation === "fork") {
-    const separator = commandArgs.indexOf("--");
-    return separator >= 0 && separator + 1 < commandArgs.length;
-  }
-  if (command === "actions" && operation === "hydrate") {
-    return true;
-  }
-  return command === "prewarm" && !hasOption(commandArgs, "--no-hydrate");
-}
-
-const sourceTransfer = transfersSource(normalizedArgs);
-let discoveredStaging: ReturnType<typeof discoverStaging> | undefined;
-if (sourceTransfer) {
-  try {
-    discoveredStaging = discoverStaging(fullCheckoutSyncRoot(false));
-    if (discoveredStaging.entries.length || discoveredStaging.incomplete) {
-      const count = (status: string) =>
-        discoveredStaging!.entries.filter((entry) => entry.status === status).length;
-      console.error(
-        `[crabbox] staging discovery: ${count("active")} active, ${count("protected")} protected, ${count("candidate")} candidates${discoveredStaging.incomplete ? "; scan will continue on later runs" : ""}. Use staging inspect for reasons.`,
-      );
-    }
-  } catch (error) {
-    console.error(
-      "[crabbox] staging discovery unavailable: " +
-        (error instanceof Error ? error.message : String(error)),
-    );
-  }
-}
 
 async function readScriptStdin() {
   return (await consumeStream(addAbortSignal(preparationAbort.signal, process.stdin))).toString(
@@ -4153,6 +4096,7 @@ function cleanupOnce() {
   }
   cleanupSucceeded = false;
   if (!childTreeSettled) {
+    failManagedCleanup();
     try {
       sourceStaging?.hold("writers");
     } catch {
@@ -4330,8 +4274,7 @@ const FAST_FAIL_HINT_WINDOW_MS = 15_000;
 const spawnManagedChild = await loadManagedChildSpawner();
 await preparationCheckpoint();
 try {
-  // Preparation can yield while a receipt or source changes. Keep the original
-  // capsule provenance and refuse before native Testbox I/O if it no longer matches.
+  // Verify the allocation still belongs to this caller before native Testbox I/O.
   testboxLeaseFreshness?.assertCurrent();
 } catch (error) {
   cleanupOnce();
@@ -4350,6 +4293,17 @@ if (sourceStaging?.recorded) {
   }
   const leaseId = optionValue(normalizedArgs, "--id");
   sourceStaging.admitted(namespace, leaseId ? [leaseId] : undefined);
+}
+try {
+  await claimManagedCleanup();
+  await preparationCheckpoint();
+} catch (error) {
+  if (error instanceof ManagedCleanupCancelled) {
+    cancellationSignal ??= error.signal;
+  }
+  await preparationCheckpoint(error);
+  cleanupOnce();
+  throw error;
 }
 const child = spawnManagedChild(childInvocation.command, childInvocation.args, {
   cwd: childCwd,
@@ -4448,26 +4402,6 @@ async function finishChildExit(code: number | null, signal: Signal | null) {
   }
   if (cancellationSignal || signal) {
     process.exit(signalExitCodes.get(cancellationSignal ?? signal!) ?? 1);
-  }
-  if (finalExitCode === 0 && discoveredStaging && !cancellationSignal && !signal) {
-    try {
-      const recovered = await recoverDiscoveredStaging(
-        fullCheckoutSyncRoot(false),
-        discoveredStaging,
-        { binary, cwd: repoRoot, signal: preparationAbort.signal },
-      );
-      if (recovered) {
-        console.error(`[crabbox] staging ${recovered.id}: ${recovered.reason}`);
-      }
-    } catch (error) {
-      console.error(
-        "[crabbox] deferred staging recovery retained its inputs: " +
-          (error instanceof Error ? error.message : String(error)),
-      );
-    }
-  }
-  if (cancellationSignal) {
-    process.exit(signalExitCodes.get(cancellationSignal) ?? 1);
   }
   if (
     finalExitCode !== 0 &&

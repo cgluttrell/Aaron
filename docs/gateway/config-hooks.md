@@ -58,6 +58,14 @@ current environment and gives recovery guidance; it does not generate a
 replacement secret or overwrite the configured reference. The CLI and Gateway
 service can have different environments.
 
+When `hooks.token` is a whole `${NAME}` reference, the Gateway keeps `NAME` out
+of the environment that agent `exec` commands, CLI backends and other host exec
+children inherit. The name active at launch is withheld, so an `exec` prepared
+before a reload of `hooks.token` still drops the newly referenced name when it
+starts. A command can still set its own value for that name. Child processes
+started outside host exec, such as plugin daemons, MCP servers and ACP
+harnesses, are not covered by this rule.
+
 `hooks.token` should be distinct from active Gateway shared-secret auth
 (`gateway.auth.token` / `OPENCLAW_GATEWAY_TOKEN` or `gateway.auth.password` /
 `OPENCLAW_GATEWAY_PASSWORD`). Startup logs a non-fatal warning on reuse;
@@ -80,7 +88,9 @@ authentication attempts from that client are throttled with `429` and
 `Retry-After`; valid authentication resets the counter. Loopback is not exempt.
 Configure trusted proxy attribution correctly before exposing a proxy route.
 
-The normal body limit is **256 KiB**, with a **30-second** body-read timeout.
+The normal body limit is **1 MiB**, with a **30-second** body-read timeout.
+A rejected body (`413`, `408` or `400`) logs a `hook request rejected` warning
+with the path and limit.
 Gmail-path mappings receive a larger derived allowance described below. Generic
 hooks parse JSON but do not require the JSON content-type header.
 
@@ -164,7 +174,7 @@ Without a default, the allowlist must admit generated `hook:` keys.
 A logical hook key is not always the stored session key. Isolated runs use fresh
 automation run sessions even when the hook key is stable. Persistence controls
 conversation reuse, not tool permissions or sandboxing. Requests sharing a
-canonical logical key are serialized through completion, even in isolated mode.
+normalized logical key are serialized through completion, even in isolated mode.
 A fixed `defaultSessionKey` therefore orders those requests but can make a later
 single request hit the admission timeout while an earlier run is still active.
 
@@ -268,7 +278,7 @@ pending items return non-2xx with `ok: false`, an incomplete-batch `error`, admi
 
 Agent fan-out derives replay identity from each rendered action even without an
 explicit idempotency key. Identical retries reconcile pending/admitted items
-within the cache lifetime; keep transforms deterministic for retries. Wake
+within the cache lifetime; keep transform results the same for identical retries. Wake
 actions dispatch immediately and have no replay identity, including mixed
 wake/agent batches. Their response includes `eventOutcome: "queued"` if any wake
 was accepted by its queue, or `"coalesced"` if every wake was coalesced by its queue.
@@ -337,7 +347,7 @@ example and must be available to the reader. Gmail fields:
 | `allowUnsafeExternalContent` | `false`                      | Dangerous: disable email safety wrapping for Gmail agent turns. Leave off for untrusted inboxes.                                                              |
 
 Gmail-path mappings use a request-body allowance of
-`max(256 KiB, min(32 MiB, 100 × (3 × maxBytes + 8192)))`. The multiplier reserves
+`max(1 MiB, min(32 MiB, 100 × (3 × maxBytes + 8192)))`. The multiplier reserves
 space for escaped content and message metadata; it is not a guarantee that every
 upstream backlog fits. The upstream history page size counts history records,
 which can contain multiple messages. Fan-out still processes only the first 200

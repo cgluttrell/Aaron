@@ -5,7 +5,7 @@ import type { CliSessionBinding } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
 import { resolveAuthProfileOrderWithMetadata } from "./auth-profiles/order.js";
-import { loadAuthProfileStoreForRuntime } from "./auth-profiles/store-runtime.js";
+import type { loadAuthProfileStoreForRuntimeAsync } from "./auth-profiles/store-runtime.js";
 import type { AuthProfileCredential, AuthProfileStore } from "./auth-profiles/types.js";
 import { resolveCliBackendConfig, resolveCliRuntimeCanonicalProvider } from "./cli-backends.js";
 import { resolveBundledCliBackendAuthPolicy } from "./cli-runner/cli-backend-auth-policy.js";
@@ -14,12 +14,7 @@ const GOOGLE_GEMINI_CLI_PROVIDER_ID = "google-gemini-cli";
 const GOOGLE_PROVIDER_ID = "google";
 const CLAUDE_CLI_PROVIDER_ID = "claude-cli";
 
-type CliExecutionAuthProfileSelection = {
-  authProfileId?: string;
-  authProfileIdSource?: "auto" | "user";
-};
-
-class CliExecutionAuthProfileError extends Error {
+export class CliExecutionAuthProfileError extends Error {
   override name = "CliExecutionAuthProfileError";
 }
 
@@ -43,7 +38,10 @@ export function selectCliExecutionAuthProfile(params: {
   authProfileProvider: string;
   config: OpenClawConfig;
   store: AuthProfileStore;
-  selected?: CliExecutionAuthProfileSelection;
+  selected?: {
+    authProfileId?: string;
+    authProfileIdSource?: "auto" | "user";
+  };
   sessionBinding?: CliSessionBinding;
   readinessMode?: "execution" | "read-only";
   metadataSnapshot?: PluginMetadataSnapshot;
@@ -133,15 +131,17 @@ export function selectCliExecutionAuthProfile(params: {
   return undefined;
 }
 
-export function resolveCliExecutionAuthProfileId(
+export async function resolveCliExecutionAuthProfileId(
   params: Omit<Parameters<typeof selectCliExecutionAuthProfile>[0], "store" | "readinessMode"> & {
     agentDir: string;
-    loadAuthProfileStoreForRuntime?: typeof loadAuthProfileStoreForRuntime;
+    loadAuthProfileStoreForRuntimeAsync?: typeof loadAuthProfileStoreForRuntimeAsync;
   },
-): string | undefined {
-  const loadStore = params.loadAuthProfileStoreForRuntime ?? loadAuthProfileStoreForRuntime;
+): Promise<string | undefined> {
+  const loadStore =
+    params.loadAuthProfileStoreForRuntimeAsync ??
+    (await import("./auth-profiles/store-runtime.js")).loadAuthProfileStoreForRuntimeAsync;
   const selected = params.selected?.authProfileId?.trim();
-  const store = loadStore(params.agentDir, {
+  const store = await loadStore(params.agentDir, {
     readOnly: true,
     allowKeychainPrompt: false,
     externalCliProviderIds: [params.cliExecutionProvider],

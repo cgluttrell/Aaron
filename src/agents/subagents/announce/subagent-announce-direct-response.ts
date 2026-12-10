@@ -1,4 +1,8 @@
 /** Interprets direct announcement responses and the existing text-fallback receipt. */
+import {
+  classifyAgentRunTerminalOutcome,
+  resolveAgentRunWaitTerminalFacts,
+} from "@openclaw/normalization-core/agent-run-terminal-outcome";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import {
   INTERNAL_MESSAGE_CHANNEL,
@@ -12,16 +16,18 @@ import {
   hasCommittedOutboundDeliveryEvidence,
   getAutomaticDeliveryEvidence,
 } from "../../embedded-agent-runner/delivery-evidence.js";
-import {
-  hasIntentionalSilentAgentPayload,
-  hasVisibleAgentPayload,
-} from "../../embedded-agent-runner/message-visibility.js";
+import { hasVisibleAgentPayload } from "../../embedded-agent-runner/message-visibility.js";
+import type { ReplyExpectation } from "../../reply-completion.js";
 import {
   buildRequesterCompletionDeliveryResult,
   hasMessagingToolDeliveryToSource,
   isGatewayAgentRunPending,
   resolvePrivateCompletionDeliveryResult,
 } from "./subagent-announce-completion-delivery.js";
+import {
+  isAnnounceSavedStateConflict,
+  summarizeDeliveryError,
+} from "./subagent-announce-delivery-retry.js";
 import type { SubagentAnnounceDeliveryResult } from "./subagent-announce-dispatch.js";
 import type { DeliveryContext } from "./subagent-announce-origin.js";
 
@@ -29,11 +35,11 @@ type DirectAnnounceResponseContext = {
   params: {
     sourceTool?: string;
     expectsCompletionMessage: boolean;
-    requireVisibleReply?: boolean;
     requesterIsSubagent: boolean;
   };
   parentOnly: boolean;
   requesterSessionBound: boolean;
+  replyExpectation: ReplyExpectation | undefined;
   deliveryTarget: Parameters<typeof hasMessagingToolDeliveryToSource>[1];
   shouldDeliverAgentFinal: boolean;
   requiresMessageToolDelivery: boolean;
@@ -50,21 +56,13 @@ type DirectAnnounceResponseContext = {
   ) => Promise<SubagentAnnounceDeliveryResult | undefined>;
 };
 
-function missingVisibleReplyResult(): SubagentAnnounceDeliveryResult {
-  return {
-    delivered: false,
-    path: "direct",
-    reason: "visible_reply_missing",
-    error: "completion agent did not produce a visible reply",
-  };
-}
-
 /** Reuses prepared facts; only the existing text-delivery owner may perform a send. */
 export function createDirectAnnounceResponseClassifier(context: DirectAnnounceResponseContext) {
   const {
     params,
     parentOnly,
     requesterSessionBound,
+    replyExpectation,
     deliveryTarget,
     shouldDeliverAgentFinal,
     requiresMessageToolDelivery,
@@ -86,13 +84,17 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
             delivered: false,
             path: "direct",
             reason: "requester_turn_pending",
-            disposition: "retryable",
+            disposition: "session_queued",
           }
         : { delivered: true, path: "direct" };
     }
 
     const directAnnounceResult = getGatewayAgentResult(directAnnounceResponse);
     const directAnnounceRecord = asOptionalRecord(directAnnounceResponse);
+    const effectiveReplyExpectation =
+      directAnnounceResult?.meta?.terminalReplyExpectation === "result-required"
+        ? "result-required"
+        : replyExpectation;
     if (parentOnly) {
       return resolvePrivateCompletionDeliveryResult(
         directAnnounceRecord,
@@ -109,45 +111,63 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
       directAnnounceResult &&
       hasMessagingToolDeliveryToSource(directAnnounceResult, deliveryTarget),
     );
+    const terminalReply = normalizeAgentRunTerminalReplySnapshot(
+      directAnnounceResult?.meta?.terminalReply,
+    );
+    const hasIntentionalSilentCompletionReply = terminalReply?.disposition === "silent";
     const hasVisibleNonSilentGatewayPayload = Boolean(
       directAnnounceResult &&
+      !hasIntentionalSilentCompletionReply &&
       hasVisibleAgentPayload(directAnnounceResult, {
         includeErrorPayloads: false,
         includeReasoningPayloads: false,
         requireTerminalContent: true,
-        includeSilentReplyPayloads: false,
       }),
     );
-    const hasIntentionalSilentCompletionReply = Boolean(
-      directAnnounceResult && hasIntentionalSilentAgentPayload(directAnnounceResult),
-    );
-    // Command delivery strips NO_REPLY payloads; the producer-owned terminal
-    // snapshot preserves intentional silence through that normalization.
-    const terminalReply = normalizeAgentRunTerminalReplySnapshot(
-      directAnnounceResult?.meta?.terminalReply,
-    );
-    // A yielded private turn may intentionally stay silent, but a failed or
-    // empty turn must not consume the batch as though its final was delivered.
     const requesterCompletedSuccessfully =
       directAnnounceRecord?.status === "ok" &&
       !directAnnounceResult?.meta?.error &&
       !directAnnounceResult?.meta?.aborted;
-    const requiresSettleReply =
-      requesterSessionBound &&
-      params.sourceTool === "subagent_settle" &&
-      !(
-        requesterCompletedSuccessfully &&
-        (terminalReply
-          ? terminalReply.disposition === "silent"
-          : hasIntentionalSilentCompletionReply) &&
-        !hasVisibleNonSilentGatewayPayload &&
-        directAnnounceResult?.meta?.yielded !== true &&
-        directAnnounceResult?.meta?.continuationPending !== true
-      );
+    const requiresSettleReply = params.sourceTool === "subagent_settle";
+    const acceptsIntentionalSilentCompletion =
+      effectiveReplyExpectation !== "result-required" &&
+      !requiresSettleReply &&
+      requesterCompletedSuccessfully &&
+      hasIntentionalSilentCompletionReply &&
+      directAnnounceResult?.meta?.yielded !== true &&
+      directAnnounceResult?.meta?.continuationPending !== true;
     const requiresAutomaticFinalReceipt =
       shouldDeliverAgentFinal &&
-      (params.expectsCompletionMessage || params.requireVisibleReply || requiresSettleReply);
+      (params.expectsCompletionMessage || params.sourceTool === "subagent_settle");
     const automaticEvidence = getAutomaticDeliveryEvidence(directAnnounceResult ?? {});
+    const missingVisibleReplyResult = (): SubagentAnnounceDeliveryResult => {
+      const terminal = resolveAgentRunWaitTerminalFacts(directAnnounceRecord ?? {});
+      const aborted =
+        directAnnounceResult?.meta?.aborted === true ||
+        (terminal && classifyAgentRunTerminalOutcome(terminal) === "cancellation");
+      const stateConflict =
+        !automaticEvidence.mayHaveSent &&
+        isAnnounceSavedStateConflict(directAnnounceResult?.meta?.error);
+      const retryAborted =
+        aborted && directAnnounceRecord?.replaySafe === true && !automaticEvidence.mayHaveSent;
+      return {
+        delivered: false,
+        path: "direct",
+        reason: stateConflict
+          ? "requester_state_conflict"
+          : aborted
+            ? "requester_aborted"
+            : "visible_reply_missing",
+        error: stateConflict
+          ? summarizeDeliveryError(directAnnounceResult?.meta?.error)
+          : aborted
+            ? "completion agent was aborted before delivering a reply"
+            : "completion agent did not produce a visible reply",
+        ...(requesterCompletedSuccessfully || retryAborted || stateConflict
+          ? { disposition: "retryable" as const }
+          : {}),
+      };
+    };
     const directDeliveryFailure =
       (shouldDeliverAgentFinal || requiresMessageToolDelivery) && directAnnounceResult
         ? getAgentCommandDeliveryFailure(directAnnounceResult)
@@ -161,9 +181,23 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
       return {
         delivered: false,
         path: "direct",
+        reason: "delivery_failed",
         error: directDeliveryFailure,
         ...(automaticEvidence.mayHaveSent ? { disposition: "ambiguous" as const } : {}),
       };
+    }
+    if (
+      (isSubagentCompletion || params.sourceTool === "subagent_settle") &&
+      requesterCompletedSuccessfully &&
+      !hasVisibleNonSilentGatewayPayload &&
+      directAnnounceResult?.meta?.yielded !== true &&
+      directAnnounceResult?.meta?.continuationPending !== true
+    ) {
+      // Consuming child findings settles delivery; the parent owns any later answer.
+      return buildRequesterCompletionDeliveryResult(
+        hasFinalMessagingToolDelivery,
+        directAnnounceResult?.meta?.finalAssistantVisibleText,
+      );
     }
     const terminalDelivery = normalizeAgentRunTerminalDeliverySnapshot(
       directAnnounceResult?.deliveryStatus,
@@ -267,7 +301,9 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
           // effects. Retain the completion for explicit recovery instead.
           disposition: "permanent_failure",
         };
-        return subagentDirectMessageCompletionRequiresMessageTool
+        return subagentDirectMessageCompletionRequiresMessageTool &&
+          (!hasIntentionalSilentCompletionReply ||
+            textCompletionDirectDeliveryKind === "failed_notice")
           ? tryTextCompletionDirectDelivery(
               textCompletionDirectDeliveryKind,
               directAnnounceResult ?? undefined,
@@ -278,7 +314,7 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
         hasFinalMessagingToolDelivery || (shouldDeliverAgentFinal && automaticFinalDelivered);
       const hasVisibleCompletionReply =
         hasRequesterVisibleFinalDelivery ||
-        (!shouldDeliverAgentFinal && !params.requireVisibleReply && hasMessagingToolDelivery) ||
+        (!shouldDeliverAgentFinal && hasMessagingToolDelivery) ||
         // Nested requesters and internal sessions observe the final in their transcript.
         // Unresolved external origins still require delivery evidence.
         (!requiresMessageToolDelivery &&
@@ -291,17 +327,14 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
                 ? normalizeMessageChannel(origin.channel) === INTERNAL_MESSAGE_CHANNEL
                 : !origin?.to,
             )));
-      const acceptsIntentionalSilentCompletion =
-        hasIntentionalSilentCompletionReply && !isSubagentCompletion;
       if (
         !hasVisibleCompletionReply &&
-        (params.requireVisibleReply ||
+        !acceptsIntentionalSilentCompletion &&
+        (effectiveReplyExpectation === "result-required" ||
           requiresSettleReply ||
           (params.expectsCompletionMessage &&
             (shouldDeliverAgentFinal ||
-              (!requiresMessageToolDelivery &&
-                !hasCompletionSideEffect &&
-                !acceptsIntentionalSilentCompletion))))
+              (!requiresMessageToolDelivery && !hasCompletionSideEffect))))
       ) {
         return missingVisibleReplyResult();
       }
@@ -323,6 +356,8 @@ export function createDirectAnnounceResponseClassifier(context: DirectAnnounceRe
       shouldDeliverAgentFinal &&
       isSubagentCompletion &&
       !hasVisibleNonSilentGatewayPayload &&
+      (!hasIntentionalSilentCompletionReply ||
+        textCompletionDirectDeliveryKind === "failed_notice") &&
       !hasMessagingToolDelivery
     ) {
       return tryTextCompletionDirectDelivery(

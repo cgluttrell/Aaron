@@ -4,15 +4,24 @@ import type { AgentHarness } from "../agents/harness/types.js";
 import type { GatewayScheduler } from "../infra/gateway-scheduler.js";
 import { LegacyPluginSdkResourceHost } from "../plugins/legacy-sdk-resource-host.js";
 import type { PluginRegistry } from "../plugins/registry-types.js";
+import { createDeferredCore } from "../shared/deferred.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import { CliPluginInvocationResources } from "./plugin-invocation-resources.js";
-import { installCliSignalExitHandlers } from "./signal-exit-barrier.js";
+import {
+  installCliSignalExitHandlers,
+  registerSignalExitGate,
+  withGatewayStartupSignalOwner,
+} from "./signal-exit-barrier.js";
 
 export type CliHarnessCleanup = {
   scheduler: GatewayScheduler;
   harnesses: Map<AgentHarness, () => Promise<void>>;
   registries: Set<PluginRegistry>;
+  /** Captured before dispatch so source replacement cannot invalidate cleanup. */
+  closeSkillsWatchers: () => Promise<void>;
   pluginResources?: CliPluginInvocationResources;
+  /** Executable routing stays available until admitted command work has settled. */
+  releaseManagedProxy?: () => Promise<void>;
 };
 
 // Entry modules must stay runtime-free. Only executable bootstraps grant this scope;
@@ -41,11 +50,9 @@ export async function retainCliProcessJobUntilExit(): Promise<void> {
   if (process.platform !== "win32" || !hasCliProcessScope()) {
     return;
   }
-  const [{ default: koffi }, { retainWindowsProcessJobUntilExit }] = await Promise.all([
-    import("koffi"),
-    import("../process/supervisor/service-child-windows-job-native.js"),
-  ]);
-  retainWindowsProcessJobUntilExit(koffi);
+  const { retainWindowsProcessJobUntilExit } =
+    await import("../process/supervisor/service-child-windows-job-native.js");
+  retainWindowsProcessJobUntilExit();
 }
 
 export async function withCliCommandCleanup<T>(
@@ -54,7 +61,9 @@ export async function withCliCommandCleanup<T>(
 ): Promise<T> {
   if (gatewayRun) {
     // Gateway owns its process lifetime; borrowed calls must not inherit CLI ownership.
-    return scope.run(undefined, () => run());
+    // The executable still needs a stop owner until its run loop installs one.
+    const executable = scope.getStore() === "process";
+    return scope.run(undefined, () => (executable ? withGatewayStartupSignalOwner(run) : run()));
   }
   if (scope.getStore() !== "process") {
     return run();
@@ -66,6 +75,8 @@ export async function withCliCommandCleanup<T>(
   const { closeOpenClawStateDatabaseAsync } = await import("../state/openclaw-state-db-cache.js");
   const { closeDefaultRetainedNativeWorkerSource } =
     await import("../infra/worker-native-lifecycle.js");
+  const { closePostgresPool } = await import("../infra/postgres-sync/pool.js");
+  const { closeSkillsWatchers } = await import("../skills/runtime/refresh.js");
   const pluginResources = new CliPluginInvocationResources();
   const releaseSignals = installCliSignalExitHandlers();
   pluginResources.adopt({ release: async () => releaseSignals() });
@@ -78,21 +89,36 @@ export async function withCliCommandCleanup<T>(
     scheduler,
     harnesses: new Map(),
     registries: new Set(),
+    closeSkillsWatchers,
     pluginResources,
   };
-  return sdkResourceHost.run(() =>
-    scope.run(cleanup, async () => {
-      try {
-        return await run(cleanup);
-      } finally {
-        // Owned shutdown runs before this drain; expired disposers keep their recorded outcome.
-        await runCliDisposerAfterPending("shared-state", async () => {
-          await closeOpenClawStateDatabaseAsync();
-          await closeDefaultRetainedNativeWorkerSource();
-        });
-      }
-    }),
-  );
+  const finished = createDeferredCore();
+  const releaseExitGate = registerSignalExitGate(finished.promise, (signal, reason) => {
+    const cause = signal ?? reason;
+    pluginResources.beginClose(
+      new DOMException(`CLI stopping${cause ? ` (${cause})` : ""}`, "AbortError"),
+    );
+    void scheduler.stop();
+  });
+  try {
+    return await sdkResourceHost.run(() =>
+      scope.run(cleanup, async () => {
+        try {
+          return await run(cleanup);
+        } finally {
+          // Owned shutdown runs before this drain; expired disposers keep their recorded outcome.
+          await runCliDisposerAfterPending("shared-state", async () => {
+            await closeOpenClawStateDatabaseAsync();
+            await closeDefaultRetainedNativeWorkerSource();
+            await closePostgresPool();
+          });
+        }
+      }),
+    );
+  } finally {
+    releaseExitGate();
+    finished.resolve();
+  }
 }
 
 export function retainCliRegistryHarnesses(

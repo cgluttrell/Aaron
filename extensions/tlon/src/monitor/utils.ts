@@ -8,7 +8,6 @@ import type {
   StableChannelIngressIdentityParams,
 } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import { expectDefined } from "openclaw/plugin-sdk/expect-runtime";
 import { asNullableRecord, readStringField } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { escapeRegExp } from "openclaw/plugin-sdk/text-utility-runtime";
@@ -240,20 +239,6 @@ function extractInlineText(items: readonly unknown[], depth = 0): string {
   return items.map((item) => renderInlineItem(item, false, depth)).join("");
 }
 
-// Extraction renders attacker-controlled content shapes; a throw must never tear down the
-// shared SSE stream (the event would replay unacked forever), so failures log and yield "".
-export function extractMessageTextSafely(
-  content: unknown,
-  runtime: { log?: (message: string) => void },
-): string {
-  try {
-    return extractMessageText(content);
-  } catch (error: unknown) {
-    runtime.log?.(`[tlon] Failed to extract message text: ${formatErrorMessage(error)}`);
-    return "";
-  }
-}
-
 export function extractMessageText(content: unknown): string {
   if (!Array.isArray(content)) {
     return "";
@@ -287,7 +272,12 @@ export function extractMessageText(content: unknown): string {
         if (codeBlock) {
           const lang = readStringField(codeBlock, "lang") ?? "";
           const code = readStringField(codeBlock, "code") ?? "";
-          return `\n\`\`\`${lang}\n${code}\n\`\`\`\n`;
+          let fenceLength = 3;
+          for (const match of code.matchAll(/`+/g)) {
+            fenceLength = Math.max(fenceLength, match[0].length + 1);
+          }
+          const fence = "`".repeat(fenceLength);
+          return `\n${fence}${lang}\n${code}\n${fence}\n`;
         }
 
         const header = asNullableRecord(block.header);

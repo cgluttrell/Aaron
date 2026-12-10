@@ -355,6 +355,9 @@ export async function applyShortTermPromotions(
           existingMemory,
           candidates: toAppend,
           ...(options.consolidation.model ? { model: options.consolidation.model } : {}),
+          ...(typeof options.consolidation.timeoutMs === "number"
+            ? { timeoutMs: options.consolidation.timeoutMs }
+            : {}),
           maxPriorEntryLossFraction,
           memoryFileMaxChars: budgetChars,
           ...(typeof options.maxPromotedSnippetTokens === "number"
@@ -506,9 +509,8 @@ export async function applyShortTermPromotions(
         if (toAppend.length > 0) {
           // Model absence or rejected output preserves the shipped append-only
           // promotion contract, so a deep sweep never loses eligible memories.
-          // The loss fraction guards semantic consolidation, not retention of
-          // older generated display sections. Rotate those sections to keep
-          // new promotions visible when MEMORY.md reaches its file budget.
+          // Semantic consolidation has a loss limit; older fully generated
+          // display sections may rotate to make new promotions visible.
           const appendPlan = buildBudgetedMemoryAppend({
             existingMemory,
             newSection: buildPromotionSection(

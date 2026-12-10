@@ -11,18 +11,18 @@ import {
   classifyUnsupportedNodeCommand,
   formatUnsupportedNodeDiagnosticWarning,
   isNodeVersionAtLeast,
+  MINIMUM_BUN_VERSION,
   parseNodeReleaseVersion,
+  SUPPORTED_NODE_VERSION_RANGE,
   type NodeReleaseVersion,
 } from "../../node-version.mjs";
-import type { RuntimeEnv } from "../runtime.js";
+import { ExitError, type RuntimeEnv } from "../runtime.js";
 import { ensureSqliteLibrarySelected } from "./bun-sqlite-library.js";
 import { isSqliteWalResetSafeVersion } from "./sqlite-runtime-version.js";
 
 export { isSupportedOpenClawNodeVersion as isSupportedNodeVersion } from "../../node-version.mjs";
 
 type RuntimeKind = "bun" | "node" | "unknown";
-
-const MINIMUM_BUN_VERSION: NodeReleaseVersion = { major: 1, minor: 4, patch: 0 };
 
 const ENGINE_CLAUSE_RE = /^\s*>=\s*v?(\d+\.\d+\.\d+)(?:\s+<\s*v?(\d+(?:\.\d+\.\d+)?))?\s*$/i;
 
@@ -168,7 +168,10 @@ export async function assertSupportedRuntime(
   // Only startup callers with a pre-dotenv snapshot may select another runtime.
   if (details.kind === "node" && argv && recoveryEnv) {
     const { recoverNodeRuntime } = await import("../../node-runtime-recovery.mjs");
-    await recoverNodeRuntime({ env: recoveryEnv });
+    if (await recoverNodeRuntime({ env: recoveryEnv })) {
+      // The replacement finished; this unsupported parent must not continue startup.
+      throw new ExitError(Number(process.exitCode ?? 0));
+    }
   }
   if (
     details.kind === "node" &&
@@ -191,11 +194,11 @@ export async function assertSupportedRuntime(
       log: (...args) => console.log(...args),
       error: (...args) => {
         const message = format(...args);
-        process.stderr.write(
-          formatConsoleDiagnosticBlock({ level: "error", message: `${message}\n` }),
-        );
+        process.stderr.write(formatConsoleDiagnosticBlock({ message: `${message}\n` }));
       },
-      exit: (code) => process.exit(code),
+      exit: (code) => {
+        throw new ExitError(code);
+      },
     };
   }
 
@@ -212,9 +215,9 @@ export async function assertSupportedRuntime(
   }
   const requirement =
     details.kind === "bun"
-      ? "openclaw requires Bun 1.4 or newer with WAL-reset-safe node:sqlite (SQLite 3.51.3+ or a patched 3.50.x/3.44.x release)."
+      ? "openclaw requires Bun 1.4.4 or newer with WAL-reset-safe node:sqlite (SQLite 3.51.3+ or a patched 3.50.x/3.44.x release)."
       : (details.sqliteProbe && nodeRuntimeFailure(details.version, details.sqliteProbe)) ||
-        "openclaw requires Node >=24.22.1 <25, or >=26.12.1.";
+        `openclaw requires Node ${SUPPORTED_NODE_VERSION_RANGE.replace(" || ", ", or ")}.`;
   const retryHint =
     details.kind === "bun"
       ? "Upgrade Bun or run OpenClaw with a supported Node release."
