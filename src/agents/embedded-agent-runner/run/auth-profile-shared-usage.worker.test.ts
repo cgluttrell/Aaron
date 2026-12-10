@@ -192,7 +192,8 @@ it("publishes a same-model Retry-After cooldown before waiting so another run se
     const maintenance = createOpenClawDatabaseMaintenanceScope();
     maintenance.run(f.succeed);
     await maintenance.close();
-    const retryAfterMs = 1_600_000;
+    // Fork T6116: within the 5-minute same-model wait budget, so the run still waits (was 1_600_000).
+    const retryAfterMs = 240_000;
     const readDuringWait = vi.spyOn(backoff, "sleepWithAbort").mockImplementation(async () => {
       const concurrentStore = ensureAuthProfileStore(f.agentDir);
       const stats = concurrentStore.usageStats?.[f.profileId];

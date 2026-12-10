@@ -440,7 +440,7 @@ describe("direct embedded retry lifecycle", () => {
       message: "Rate limited by mock; retry after 3600 seconds.",
     });
     expect(attempts).toBe(1);
-    expect(mockedSleep).not.toHaveBeenCalledWith(3_600_000, expect.anything());
+    expect(mockedSleep).not.toHaveBeenCalled();
   });
 
   it.each(["assistant", "prompt"] as const)(
