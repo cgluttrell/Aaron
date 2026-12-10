@@ -5,26 +5,23 @@ import { parseClaudeCodeVersion, supportsClaudeDynamicSystemPromptSections } fro
 import { resolveClaudeTerminalExecutable } from "./session-catalog-executable.js";
 
 const log = createSubsystemLogger("anthropic-cli-version");
-// A failed probe falls back to the transport floor; retry later rather than pin that floor for
-// the process lifetime (T2831: one timed-out probe kept Opus 5.5 rejected until restart).
+
 const FAILED_PROBE_RETRY_MS = 60_000;
 const LATE_RESULT_GRACE_MS = 200;
-/** Share one lazy discovery result between native CLI capabilities and OAuth identity. */
-export function createClaudeCodeVersionProbe(
-  api: OpenClawPluginApi,
-  options: { nowMs?: () => number } = {},
-) {
-  const nowMs = options.nowMs ?? Date.now;
+
+/** Share one discovery result between native CLI capabilities and OAuth identity. */
+export function createClaudeCodeVersionProbe(api: OpenClawPluginApi) {
   let installedVersion: string | undefined;
   let inFlight: Promise<string | undefined> | undefined;
   let failedAt: number | undefined;
-  let lastFailure: string | undefined;
   const probe = async (): Promise<string | undefined> => {
     try {
       // Login-shell PATH discovery can block well beyond the request probe budget.
       const executable = resolveClaudeTerminalExecutable(process.env, { pathStrategy: "direct" });
       if (!executable) {
-        lastFailure = "executable-missing";
+        log.warn(
+          "Claude Code version probe: executable-missing; OAuth requests keep the built-in version floor",
+        );
         return undefined;
       }
       // The runner retains process cleanup; requests need not wait for a slow tree kill.
@@ -35,34 +32,33 @@ export function createClaudeCodeVersionProbe(
         maxOutputBytes: { stdout: 1_024, stderr: 1_024 },
         terminateOnOutputLimit: true,
       });
-      // A stalled event loop can also make the runner classify an exited CLI as timed out;
-      // its complete stdout is still installed-version evidence. Other failures stay rejected.
       const readVersion = (result: Awaited<typeof run>) =>
         (result.code === 0 || result.termination === "timeout") && !result.outputLimitExceeded
           ? parseClaudeCodeVersion(result.stdout)
           : undefined;
-      // A main-thread stall can outlast the request budget even when the CLI answered in
-      // milliseconds; keep that late answer for later requests instead of discarding it.
+      // A late but complete runner result still identifies the installed CLI for later requests.
       run.then(
         (result) => {
           installedVersion ??= readVersion(result);
         },
         () => undefined,
       );
-      // After a stall the CLI has usually exited already; a short grace lets this request use it.
       const result = await withTimeout(run, 1_500).catch(
         async () => await withTimeout(run, LATE_RESULT_GRACE_MS),
       );
       installedVersion ??= readVersion(result);
       if (!installedVersion) {
-        lastFailure =
-          result.code === 0 && result.termination === "exit"
-            ? "unparseable-output"
-            : `code=${result.code} termination=${result.termination}`;
+        log.warn(
+          result.code === 0 && !result.outputLimitExceeded
+            ? "Claude Code version probe: unparseable-output; OAuth requests keep the built-in version floor"
+            : "Claude Code version probe: command-failed; OAuth requests keep the built-in version floor",
+        );
       }
       return installedVersion;
     } catch {
-      lastFailure = "probe-error";
+      log.warn(
+        "Claude Code version probe: probe-error; OAuth requests keep the built-in version floor",
+      );
       return undefined;
     }
   };
@@ -73,19 +69,11 @@ export function createClaudeCodeVersionProbe(
     if (inFlight) {
       return await inFlight;
     }
-    if (failedAt !== undefined && nowMs() - failedAt < FAILED_PROBE_RETRY_MS) {
+    if (failedAt !== undefined && Date.now() - failedAt < FAILED_PROBE_RETRY_MS) {
       return undefined;
     }
     inFlight = probe().then((version) => {
-      // Silent before T2831; a missing version decides what every OAuth request advertises.
-      if (version) {
-        log.info(`claude code version probe: ${version}`);
-      } else {
-        log.warn(
-          `claude code version probe found no version (${lastFailure ?? "unknown"}); OAuth requests use the transport floor; retry in ${FAILED_PROBE_RETRY_MS / 1_000}s`,
-        );
-      }
-      failedAt = version ? undefined : nowMs();
+      failedAt = version ? undefined : Date.now();
       inFlight = undefined;
       return version;
     });

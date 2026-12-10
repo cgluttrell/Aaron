@@ -194,7 +194,7 @@ function runProtectedFrv(
   writeFileSync(
     gh,
     `#!${process.execPath}
-const fs = require("node:fs");
+import fs from "node:fs";
 const args = process.argv.slice(2);
 fs.appendFileSync("calls.jsonl", JSON.stringify(args) + "\\n");
 const fail = (message, code) => { console.error(message); process.exit(code); };
@@ -233,19 +233,34 @@ if (${endpoint.includes("/jobs?")}) {
         "--input-type=module",
         "-e",
         `
-      import {createClient} from ${JSON.stringify(moduleUrl)};
-      import {existsSync} from "node:fs";
+      import childProcess from "node:child_process";
+      import {syncBuiltinESMExports} from "node:module";
+      import {promisify} from "node:util";
       import {releaseGhRateLimitRetryAt, classifyReleaseGhTransportError} from ${JSON.stringify(pathToFileURL(join(process.cwd(), "scripts/full-release-validation-policy.mjs")).href)};
       const throttled = ["403", "429"].includes(${JSON.stringify(failure)});
       if (throttled) Date.now = () => 10_000;
       if (${JSON.stringify(failure)} === "transient-deadline") {
-        Date.now = () => existsSync("calls.jsonl") ? 20_000 : 10_000;
+        let transportCompleted = false;
+        const execFileAsync = promisify(childProcess.execFile);
+        childProcess.execFile = Object.assign(childProcess.execFile.bind(childProcess), {
+          [promisify.custom]: async (...args) => {
+            try {
+              return await execFileAsync(...args);
+            } finally {
+              transportCompleted = true;
+            }
+          },
+        });
+        syncBuiltinESMExports();
+        // Expire after transport settles; the child can write before Bun arms its initial timer.
+        Date.now = () => transportCompleted ? 20_000 : 10_000;
         const nativeSetTimeout = globalThis.setTimeout;
         globalThis.setTimeout = (...args) => {
           if (Date.now() >= 15_000) throw new Error("transport scheduled work after its deadline");
           return nativeSetTimeout(...args);
         };
       }
+      const {createClient} = await import(${JSON.stringify(moduleUrl)});
       try {
         console.log(JSON.stringify(await createClient(${JSON.stringify(REPOSITORY)}, { cachedReads: ${cachedReads} })[${JSON.stringify(method)}](...${JSON.stringify(args)})));
       } catch (error) {
@@ -617,7 +632,8 @@ ${clockStep ? `let ticks = 0; const now = Date.now(); Date.now = () => now + tic
   writeFileSync(
     gh,
     `#!${process.execPath}
-const fs = require("node:fs");
+import fs from "node:fs";
+import { join } from "node:path";
 const args = process.argv.slice(2);
 fs.appendFileSync("calls.jsonl", JSON.stringify(args) + "\\n");
 const reject = () => { console.error("unplanned or mutating request"); process.exit(23); };
@@ -626,7 +642,7 @@ if (legacy && args[0] === "run" && args[1] === "download" && args[2] === "77") {
   const name = args[args.indexOf("--name") + 1];
   if (name !== "full-release-execution-plan-77" && !name.startsWith("full-release-decision-77-")) reject();
   const decision = name.startsWith("full-release-decision-");
-  fs.copyFileSync(decision ? "legacy-decision.json" : "legacy-plan.json", require("node:path").join(args[args.indexOf("--dir") + 1], decision ? "full-release-decision.json" : "full-release-execution-plan.json"));
+  fs.copyFileSync(decision ? "legacy-decision.json" : "legacy-plan.json", join(args[args.indexOf("--dir") + 1], decision ? "full-release-decision.json" : "full-release-execution-plan.json"));
   process.exit(0);
 }
 if (args[0] !== "api" || (!legacy && (!args.includes("GET") || !args.includes("github.com"))) || !args.includes("Cache-Control: max-age=0")) reject();

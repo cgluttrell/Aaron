@@ -66,7 +66,6 @@ export function createSlackProgressRuntime(runtimeParams: {
         cfg,
         token: ctx.botToken,
         accountId: account.accountId,
-        conversationChannelId: message.channel,
         eventScope: prepared.eventScope,
         // Impersonated Slack messages cannot be deleted. Keep the temporary
         // preview app-authored and apply custom identity only to final delivery.
@@ -80,7 +79,6 @@ export function createSlackProgressRuntime(runtimeParams: {
           }
           return ts;
         },
-        log: logVerbose,
         warn: logVerbose,
       })
     : undefined;
@@ -383,6 +381,7 @@ export function createSlackProgressRuntime(runtimeParams: {
         preambleOnlyProgress
           ? {
               text: previewText,
+              escapeMentions: true,
               allowNewMessage: typeof latestLine !== "object" || latestLine.complete !== false,
               ...(snapshot.preparedBlocks
                 ? { blocks: buildSlackProgressTextBlocks(snapshot.preparedBlocks) }
@@ -393,8 +392,16 @@ export function createSlackProgressRuntime(runtimeParams: {
                 text: progressCard.resolveCardText(cardBlocks),
                 blocks: cardBlocks,
               }
-            : snapshot.preparedBlocks
-              ? { text: previewText, blocks: buildSlackProgressTextBlocks(snapshot.preparedBlocks) }
+            : snapshot.preparedBlocks || (isProgressMode && slackProgressStyle === "compact")
+              ? {
+                  text: previewText,
+                  ...(isProgressMode && slackProgressStyle === "compact"
+                    ? { escapeMentions: true as const }
+                    : {}),
+                  ...(snapshot.preparedBlocks
+                    ? { blocks: buildSlackProgressTextBlocks(snapshot.preparedBlocks) }
+                    : {}),
+                }
               : previewText,
       );
       if (cardBlocks) {
@@ -449,12 +456,19 @@ export function createSlackProgressRuntime(runtimeParams: {
   });
   const commentaryProgressEnabled = progressDraft.commentaryProgressEnabled;
 
+  // Core fires onReasoningEnd and onAssistantMessageStart without awaiting
+  // them, so a draft boundary can land while the final reply is delivered; it
+  // waits for this, or it would stop the stream under the answer.
+  let nativeFinalDelivery: Promise<unknown> | undefined;
   const deliverNativeFinal = async (
     payload: ReplyPayload,
     kind: ReplyDispatchKind,
   ): Promise<LivePreviewDeliveryResult> => {
-    await cancelNativeUpdates();
-    return await withNativeStreamOrder(() => deliverNativeFinalNow(payload, kind));
+    const run = cancelNativeUpdates().then(() =>
+      withNativeStreamOrder(() => deliverNativeFinalNow(payload, kind)),
+    );
+    nativeFinalDelivery = run.catch(() => undefined);
+    return await run;
   };
 
   const deliverNativeFinalNow = async (payload: ReplyPayload, kind: ReplyDispatchKind) => {
@@ -581,6 +595,11 @@ export function createSlackProgressRuntime(runtimeParams: {
       return false;
     }
     if (!isProgressMode) {
+      // Each merge reprocesses the accumulated reasoning, so a long stream with
+      // no preview to show it would block the event loop for nothing.
+      if (!previewToolProgressEnabled) {
+        return false;
+      }
       const normalized = progressDraft
         .mergeReasoningProgress(payload.text, {
           snapshot: payload.isReasoningSnapshot === true,
@@ -611,6 +630,9 @@ export function createSlackProgressRuntime(runtimeParams: {
     if (useNativeProgressStreaming) {
       if (!nativeUpdatesStopped && options?.force !== true) {
         return false;
+      }
+      if (options?.force !== true) {
+        await nativeFinalDelivery;
       }
       await cancelNativeUpdates();
     }
@@ -708,7 +730,6 @@ export function createSlackProgressRuntime(runtimeParams: {
   return {
     draftStream,
     previewLifecycle,
-    isProgressMode,
     useDraftProgressCard,
     useNativeProgressStreaming,
     progressDraftActive,

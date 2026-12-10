@@ -1,4 +1,5 @@
 import { channel } from "node:diagnostics_channel";
+import fs from "node:fs/promises";
 import { totalmem } from "node:os";
 import { getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import {
@@ -6,23 +7,18 @@ import {
   type DiagnosticMemoryPressureEvent,
   type DiagnosticMemoryUsage,
 } from "../infra/diagnostic-events.js";
+import { getSessionRowSelectionMetrics } from "../infra/gateway-work-metrics.js";
+import { getOldGenerationAfterGcBytes } from "../infra/gc-observer.js";
 import { sampleTrackedWorkerMemory } from "../infra/worker-cpu.js";
-import {
-  readCgroupMemorySample,
-  type DispatchPressureSample,
-} from "../process/dispatch-pressure-guard.js";
+import { getWorkerMessageMetrics } from "../infra/worker-message-metrics.js";
 import { createSubsystemLogger } from "./subsystem.js";
 
 const WARNING_RATIO = 0.8;
 const CRITICAL_RATIO = 0.9;
-const GIB = 1024 ** 3;
-const DEFAULT_CGROUP_WARNING_BYTES = 4 * GIB;
-const DEFAULT_CGROUP_CRITICAL_BYTES = 6 * GIB;
-const DEFAULT_CGROUP_GROWTH_WARNING_BYTES = GIB;
-const DEFAULT_CGROUP_GROWTH_CRITICAL_BYTES = 2 * GIB;
-const DEFAULT_CGROUP_GROWTH_WINDOW_MS = 10 * 60_000;
 const DEFAULT_PRESSURE_REPEAT_MS = 5 * 60 * 1000;
 const BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB"] as const;
+// Retain the named channel between samples, including periods without subscribers.
+const memoryPressure = channel("openclaw.memory.critical");
 
 // Bun's compatibility probe walks the heap and does not describe a V8 allocation limit.
 let defaultHeapSizeLimitBytes: number | undefined;
@@ -37,11 +33,6 @@ type DiagnosticMemoryThresholds = {
   rssCriticalBytes?: number;
   heapUsedWarningBytes?: number;
   heapUsedCriticalBytes?: number;
-  cgroupMemoryWarningBytes?: number;
-  cgroupMemoryCriticalBytes?: number;
-  cgroupMemoryGrowthWarningBytes?: number;
-  cgroupMemoryGrowthCriticalBytes?: number;
-  growthWindowMs?: number;
   pressureRepeatMs?: number;
 };
 
@@ -50,89 +41,104 @@ type MemoryPressure = Omit<DiagnosticMemoryPressureEvent, "seq" | "ts" | "type">
   thresholdBytes: number;
 };
 const lastPressureAtByKey = new Map<string, number>();
-let lastCgroupSample: { ts: number; workingSetBytes: number } | undefined;
 
-function cgroupMetrics(sample: DispatchPressureSample) {
-  return {
-    cgroupMemoryBytes: sample.currentBytes,
-    cgroupMemoryWorkingSetBytes: sample.workingSetBytes,
-    cgroupMemoryFileCacheBytes: sample.fileCacheBytes,
-    ...(sample.maxBytes !== undefined ? { cgroupMemoryMaxBytes: sample.maxBytes } : {}),
+type ProcessFootprint = Pick<DiagnosticMemoryUsage, "anonymousRssBytes" | "anonymousSwapBytes">;
+
+async function readProcessFootprint(): Promise<ProcessFootprint> {
+  const processFootprint: ProcessFootprint = {};
+  try {
+    const status = await fs.readFile("/proc/self/status", "utf8");
+    for (const [counter, field] of [
+      ["RssAnon", "anonymousRssBytes"],
+      ["VmSwap", "anonymousSwapBytes"],
+    ] as const) {
+      const value = status.match(new RegExp(`^${counter}:\\s+(\\d+)\\s+kB$`, "m"))?.[1];
+      if (value !== undefined) {
+        processFootprint[field] = Number(value) * 1024;
+      }
+    }
+  } catch {
+    // Restricted proc mounts may provide no anonymous-page counters.
+  }
+  return processFootprint;
+}
+
+/** One pending OS read must never hold the heartbeat's liveness or pressure checks. */
+export function createDiagnosticMemorySampler(isCurrent: () => boolean) {
+  let pending = false;
+  return (
+    emitSample: boolean,
+    options?: { emitMemorySample?: EmitDiagnosticMemorySample },
+  ): void => {
+    if (options?.emitMemorySample) {
+      options.emitMemorySample({ emitSample });
+      return;
+    }
+    const linuxSample = emitSample && process.platform === "linux";
+    const sampledAt = performance.now();
+    const memory = emitDiagnosticMemorySample({ emitSample: emitSample && !linuxSample });
+    if (!linuxSample || pending) {
+      return;
+    }
+    pending = true;
+    const uptimeMs = Math.round(process.uptime() * 1000);
+    void readProcessFootprint().then((processFootprint) => {
+      pending = false;
+      if (isCurrent()) {
+        const publicationDelayMs = Math.round(performance.now() - sampledAt);
+        // The event timestamp is publication time; age the acquired samples without
+        // mutating rows already shared with pressure events. Coverage stays acquisition-scoped.
+        publishMemorySample(
+          {
+            ...memory,
+            ...processFootprint,
+            workerHeaps: memory.workerHeaps?.map((worker) =>
+              worker.sampleAgeMs === undefined
+                ? worker
+                : Object.assign({}, worker, {
+                    sampleAgeMs: worker.sampleAgeMs + publicationDelayMs,
+                  }),
+            ),
+          },
+          uptimeMs,
+        );
+      }
+    });
   };
 }
 
-function pickCgroupPressure(
-  memory: DiagnosticMemoryUsage,
-  sample: DispatchPressureSample | undefined,
-  now: number,
-  thresholds: DiagnosticMemoryThresholds | undefined,
-): { threshold: MemoryPressure | null; growth: MemoryPressure | null } {
-  const previous = lastCgroupSample;
-  lastCgroupSample = sample ? { ts: now, workingSetBytes: sample.workingSetBytes } : undefined;
-  if (!sample) {
-    return { threshold: null, growth: null };
-  }
-  const metrics = cgroupMetrics(sample);
-  const thresholdCandidates = [
-    ["critical", thresholds?.cgroupMemoryCriticalBytes ?? DEFAULT_CGROUP_CRITICAL_BYTES],
-    ["warning", thresholds?.cgroupMemoryWarningBytes ?? DEFAULT_CGROUP_WARNING_BYTES],
-  ] as const;
-  const matchedThreshold = thresholdCandidates.find(([, limit]) => sample.workingSetBytes >= limit);
-  const threshold: MemoryPressure | null = matchedThreshold
-    ? {
-        level: matchedThreshold[0],
-        reason: "cgroup_memory_threshold",
-        memory,
-        usedBytes: sample.workingSetBytes,
-        thresholdBytes: matchedThreshold[1],
-        ...metrics,
-      }
-    : null;
-  if (
-    !previous ||
-    now <= previous.ts ||
-    now - previous.ts > (thresholds?.growthWindowMs ?? DEFAULT_CGROUP_GROWTH_WINDOW_MS)
-  ) {
-    return { threshold, growth: null };
-  }
-  const change = sample.workingSetBytes - previous.workingSetBytes;
-  const growthCandidates = [
-    [
-      "critical",
-      thresholds?.cgroupMemoryGrowthCriticalBytes ?? DEFAULT_CGROUP_GROWTH_CRITICAL_BYTES,
-    ],
-    ["warning", thresholds?.cgroupMemoryGrowthWarningBytes ?? DEFAULT_CGROUP_GROWTH_WARNING_BYTES],
-  ] as const;
-  const matchedGrowth = growthCandidates.find(([, limit]) => change >= limit);
-  return {
-    threshold,
-    growth: matchedGrowth
-      ? {
-          level: matchedGrowth[0],
-          reason: "cgroup_memory_growth",
-          memory,
-          usedBytes: change,
-          thresholdBytes: matchedGrowth[1],
-          cgroupMemoryGrowthBytes: change,
-          windowMs: now - previous.ts,
-          ...metrics,
-        }
-      : null,
-  };
+function publishMemorySample(memory: DiagnosticMemoryUsage, uptimeMs: number): void {
+  emitDiagnosticEvent({
+    type: "diagnostic.memory.sample",
+    memory: {
+      ...memory,
+      heapSpaces: DEFAULT_IS_BUN_RUNTIME ? undefined : getHeapSpaceStatistics(),
+    },
+    uptimeMs,
+  });
 }
 
 function isPositiveMemoryLimit(value: number | undefined): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-function normalizeMemoryUsage(memory: NodeJS.MemoryUsage): DiagnosticMemoryUsage {
+function normalizeMemoryUsage(
+  memory: NodeJS.MemoryUsage,
+  collectDiagnostics: boolean,
+): DiagnosticMemoryUsage {
   return {
     rssBytes: memory.rss,
     heapTotalBytes: memory.heapTotal,
     heapUsedBytes: memory.heapUsed,
     externalBytes: memory.external,
     arrayBuffersBytes: memory.arrayBuffers,
-    ...sampleTrackedWorkerMemory(),
+    ...(collectDiagnostics
+      ? {
+          ...sampleTrackedWorkerMemory(),
+          workerMessages: getWorkerMessageMetrics(),
+          sessionRowSelections: getSessionRowSelectionMetrics(),
+        }
+      : {}),
   };
 }
 
@@ -141,9 +147,10 @@ function pickPressure(
   heapLimitBytes: number | undefined,
   rssLimitBytes: number | undefined,
   thresholds?: DiagnosticMemoryThresholds,
+  processMemory?: { usedBytes: number; limitBytes: number },
 ): MemoryPressure | null {
   // Compare isolates to their own limits, never summed worker heaps to the main heap.
-  // Within each severity the main heap is primary, followed by workers and process RSS.
+  // Within each severity prefer heap and RSS ownership over shared allowance pressure.
   const signals: {
     reason: MemoryPressure["reason"];
     usedBytes: number;
@@ -174,6 +181,7 @@ function pickPressure(
       warning: thresholds?.rssWarningBytes,
       critical: thresholds?.rssCriticalBytes,
     },
+    ...(processMemory ? [{ reason: "process_memory_threshold" as const, ...processMemory }] : []),
   ];
   for (const [level, ratio] of [
     ["critical", CRITICAL_RATIO],
@@ -269,6 +277,11 @@ function logMemoryPressure(pressure: MemoryPressure): void {
       pressure.memory.workerArrayBuffersBytes,
     ) +
     formatOptionalPressureMetric("workerCount", pressure.memory.workerCount) +
+    formatOptionalPressureMetric("postgresBridgeCount", pressure.memory.postgresBridgeCount) +
+    formatOptionalPressureMetric(
+      "postgresPoolSelfRootCount",
+      pressure.memory.postgresPoolSelfRootCount,
+    ) +
     formatOptionalPressureMetric("workerHeapSampledCount", pressure.memory.workerHeapSampledCount) +
     formatOptionalPressureMetric(
       "workerArrayBuffersSampledCount",
@@ -291,80 +304,82 @@ function logMemoryPressure(pressure: MemoryPressure): void {
     formatOptionalPressureMetric("limitBytes", pressure.limitBytes) +
     formatOptionalPressureMetric("usedBytes", pressure.usedBytes) +
     formatOptionalPressureMetric("workerThreadId", pressure.workerThreadId) +
-    formatOptionalPressureMetric("cgroupMemoryBytes", pressure.cgroupMemoryBytes) +
-    formatOptionalPressureMetric(
-      "cgroupMemoryWorkingSetBytes",
-      pressure.cgroupMemoryWorkingSetBytes,
-    ) +
-    formatOptionalPressureMetric(
-      "cgroupMemoryFileCacheBytes",
-      pressure.cgroupMemoryFileCacheBytes,
-    ) +
-    formatOptionalPressureMetric("cgroupMemoryGrowthBytes", pressure.cgroupMemoryGrowthBytes) +
-    formatOptionalPressureMetric("cgroupMemoryMaxBytes", pressure.cgroupMemoryMaxBytes) +
     (pressure.memory.workerCount
-      ? " workerLimitScope=js-heap-only; external/ArrayBuffers are not capped; nested workers are not included."
+      ? " workerLimitScope=js-heap-only; external/ArrayBuffers are not capped; nested worker heaps are not included."
       : "") +
     ` ${nextStep}`;
   log.warn(message);
 }
 
-export function emitDiagnosticMemorySample(options?: {
-  now?: number;
-  memoryUsage?: NodeJS.MemoryUsage;
-  /**
-   * Injected service-cgroup sample; `null` means none. When omitted, cgroup v2 is read only if
-   * `memoryUsage` is also live (not injected).
-   */
-  cgroupMemory?: DispatchPressureSample | null;
-  heapSizeLimitBytes?: number;
-  processMemoryLimitBytes?: number;
-  physicalMemoryBytes?: number;
-  isBunRuntime?: boolean;
-  uptimeMs?: number;
-  thresholds?: DiagnosticMemoryThresholds;
-  emitSample?: boolean;
-}): DiagnosticMemoryUsage {
+export function emitDiagnosticMemorySample(
+  options?: {
+    now?: number;
+    memoryUsage?: NodeJS.MemoryUsage;
+    heapSizeLimitBytes?: number;
+    processMemoryLimitBytes?: number;
+    physicalMemoryBytes?: number;
+    isBunRuntime?: boolean;
+    uptimeMs?: number;
+    thresholds?: DiagnosticMemoryThresholds;
+    emitSample?: boolean;
+  },
+  collectDiagnostics = true,
+): DiagnosticMemoryUsage {
   const now = options?.now ?? Date.now();
-  const memory = normalizeMemoryUsage(options?.memoryUsage ?? process.memoryUsage());
+  const memory = normalizeMemoryUsage(
+    options?.memoryUsage ?? process.memoryUsage(),
+    collectDiagnostics,
+  );
   const isBun = options?.isBunRuntime ?? DEFAULT_IS_BUN_RUNTIME;
   const heapLimitBytes = isBun
     ? undefined
     : (options?.heapSizeLimitBytes ??
       (defaultHeapSizeLimitBytes ??= getHeapStatistics().heap_size_limit));
-  const memoryLimits = [
-    options?.processMemoryLimitBytes ?? DEFAULT_PROCESS_MEMORY_LIMIT_BYTES,
-    options?.physicalMemoryBytes ?? DEFAULT_PHYSICAL_MEMORY_BYTES,
-  ].filter(isPositiveMemoryLimit);
+  const processLimitBytes = options?.processMemoryLimitBytes ?? DEFAULT_PROCESS_MEMORY_LIMIT_BYTES;
+  const physicalMemoryBytes = options?.physicalMemoryBytes ?? DEFAULT_PHYSICAL_MEMORY_BYTES;
+  const memoryLimits = [processLimitBytes, physicalMemoryBytes].filter(isPositiveMemoryLimit);
+  // Node/Linux accounts for cgroup charges that RSS does not include. Unconstrained
+  // hosts and other runtimes do not provide this same remaining-allowance signal.
+  const availableMemoryBytes =
+    !isBun &&
+    process.platform === "linux" &&
+    isPositiveMemoryLimit(processLimitBytes) &&
+    isPositiveMemoryLimit(physicalMemoryBytes) &&
+    processLimitBytes < physicalMemoryBytes
+      ? process.availableMemory()
+      : undefined;
+  const processMemory =
+    availableMemoryBytes !== undefined &&
+    Number.isFinite(availableMemoryBytes) &&
+    availableMemoryBytes >= 0 &&
+    availableMemoryBytes <= processLimitBytes
+      ? { usedBytes: processLimitBytes - availableMemoryBytes, limitBytes: processLimitBytes }
+      : undefined;
   const rssLimitBytes = memoryLimits.length ? Math.min(...memoryLimits) : undefined;
-  const shouldEmitSample = options?.emitSample !== false;
+  const shouldEmitSample = collectDiagnostics && options?.emitSample !== false;
+  memory.heapSizeLimitBytes = heapLimitBytes;
+  memory.oldGenerationAfterGcBytes = isBun ? undefined : getOldGenerationAfterGcBytes();
 
   if (shouldEmitSample) {
-    emitDiagnosticEvent({
-      type: "diagnostic.memory.sample",
-      memory: {
-        ...memory,
-        heapSpaces: DEFAULT_IS_BUN_RUNTIME ? undefined : getHeapSpaceStatistics(),
-      },
-      uptimeMs: options?.uptimeMs ?? Math.round(process.uptime() * 1000),
-    });
+    publishMemorySample(memory, options?.uptimeMs ?? Math.round(process.uptime() * 1000));
   }
 
-  const cgroup =
-    options?.cgroupMemory !== undefined
-      ? (options.cgroupMemory ?? undefined)
-      : options?.memoryUsage
-        ? undefined
-        : readCgroupMemorySample();
-  const cgroupPressure = pickCgroupPressure(memory, cgroup, now, options?.thresholds);
-  const pressure =
-    cgroupPressure.threshold ??
-    pickPressure(memory, heapLimitBytes, rssLimitBytes, options?.thresholds) ??
-    cgroupPressure.growth;
-  if (pressure?.level === "critical") {
-    channel("openclaw.memory.critical").publish(undefined);
+  const pressure = pickPressure(
+    memory,
+    heapLimitBytes,
+    rssLimitBytes,
+    options?.thresholds,
+    processMemory,
+  );
+  if (
+    pressure?.level === "critical" ||
+    (processMemory &&
+      processMemory.usedBytes >= Math.floor(processMemory.limitBytes * WARNING_RATIO))
+  ) {
+    memoryPressure.publish(pressure?.level === "critical");
   }
   if (
+    collectDiagnostics &&
     pressure &&
     shouldEmitPressure(
       pressure,
@@ -381,9 +396,9 @@ export function emitDiagnosticMemorySample(options?: {
   return memory;
 }
 
+/** @internal Test-support reset; see diagnostic.test-support.ts. */
 export function resetDiagnosticMemoryForTest(): void {
   lastPressureAtByKey.clear();
-  lastCgroupSample = undefined;
 }
 
 // The logging-core SDK shipped these optional inputs before automatic bundles retired.

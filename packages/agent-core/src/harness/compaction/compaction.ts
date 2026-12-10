@@ -1,73 +1,49 @@
-import type { Model, StreamFn, Usage } from "@openclaw/llm-core";
+import type { Model, ModelRequestHeaders, StreamFn, Usage } from "@openclaw/llm-core";
 import {
   CHARS_PER_TOKEN_ESTIMATE,
   estimateStringChars,
 } from "@openclaw/normalization-core/cjk-chars";
-import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { sliceUtf16Safe, truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type { AgentCoreCompletionRuntimeDeps } from "../../runtime-deps.js";
 import type { AgentMessage, ThinkingLevel } from "../../types.js";
-import { isRuntimeContextCarrier } from "../messages.js";
-import { buildSessionContext, projectSessionEntryMessage } from "../session/session.js";
+import { buildSessionContext } from "../session/session.js";
 import { selectResetKeptEntries } from "../session/tool-result-pairing.js";
 import { CompactionError, err, ok, type Result, type SessionTreeEntry } from "../types.js";
 import {
-  formatSplitTurnSourceAsk,
-  latestCompactionUserText,
-  selectCompactionRequestMessages,
-  stripPreviousCompactionMetadata,
-} from "./request-scope.js";
+  estimateTokens,
+  findCutPoint,
+  getMessageFromEntryForCompaction,
+  type CompactionRetentionConstraints,
+} from "./compaction-cut-point.js";
+import {
+  type CompactionDetails,
+  MAX_LATEST_USER_REQUEST_CHARS,
+  parseCompactionDetails,
+} from "./compaction-details.js";
 import { runSummarizationCompletion } from "./summarization-completion.js";
 import { buildSummaryCheckpointPrompt } from "./summary-checkpoint-prompt.js";
 import {
+  clearCompactionPendingAskSection,
   computeFileLists,
   createFileOps,
+  extractCompactionMessageText,
   extractFileOpsFromMessage,
+  findLatestCompactionUserMessage,
   type FileOperations,
   formatCompactionUserLabel,
   formatFileOperations,
-  getCompactionContent,
   mergeSummaryFileOperations,
-  stringifyCompactionValue,
+  removeGeneratedCompactionSection,
 } from "./utils.js";
 
-/** File-operation details stored on generated compaction entries. */
-export interface CompactionDetails {
-  readFiles: string[];
-  modifiedFiles: string[];
-  /** Run-owned request that remains active across another compaction generation. */
-  latestUnresolvedUserRequest?: string;
-}
+export {
+  estimateTokens,
+  findCutPoint,
+  findTurnStartIndex,
+  IMAGE_BLOCK_TOKENS,
+} from "./compaction-cut-point.js";
 
-function parseCompactionDetails(value: unknown): CompactionDetails | undefined {
-  const details = asOptionalRecord(value);
-  if (
-    !details ||
-    !Array.isArray(details.readFiles) ||
-    !details.readFiles.every((file): file is string => typeof file === "string") ||
-    !Array.isArray(details.modifiedFiles) ||
-    !details.modifiedFiles.every((file): file is string => typeof file === "string")
-  ) {
-    return undefined;
-  }
-  const request = details.latestUnresolvedUserRequest;
-  const latestUnresolvedUserRequest =
-    typeof request === "string" && request.length <= MAX_LATEST_USER_REQUEST_CHARS
-      ? request
-      : undefined;
-  return {
-    readFiles: details.readFiles,
-    modifiedFiles: details.modifiedFiles,
-    ...(latestUnresolvedUserRequest ? { latestUnresolvedUserRequest } : {}),
-  };
-}
-
-function getMessageFromEntryForCompaction(entry: SessionTreeEntry): AgentMessage | undefined {
-  if (entry.type === "compaction") {
-    return undefined;
-  }
-  return projectSessionEntryMessage(entry);
-}
+export type { CompactionDetails } from "./compaction-details.js";
 
 /** Generated compaction data ready to be persisted as a compaction entry. */
 export interface CompactionResult<T = unknown> {
@@ -81,17 +57,17 @@ export interface CompactionResult<T = unknown> {
 }
 
 // Persisted summaries replay on every later request, so their owner enforces
-// this provider-independent 16K hard bound.
+// this provider-independent default unless the operator chooses another ceiling.
 export const MAX_COMPACTION_SUMMARY_CHARS = 16_000;
 export const SUMMARY_TRUNCATED_MARKER = "\n\n[Compaction summary truncated to fit budget]";
 const TURN_CONTEXT_PREFIX = "\n\n---\n\n**Turn Context (split turn):**\n\n";
-const MAX_LATEST_USER_REQUEST_CHARS = 800;
 const LATEST_USER_REQUEST_TRUNCATED_MARKER = "\n[... latest user request truncated ...]\n";
 const MAX_REQUIRED_ASK_CONTEXT_CHARS = 2_000;
 const REQUIRED_ASK_CONTEXT_TRUNCATED_MARKER = "\n[... split-turn ask context truncated ...]\n";
 
 function extractLatestUserRequest(messages: AgentMessage[]): string | undefined {
-  const source = latestCompactionUserText(messages);
+  const message = findLatestCompactionUserMessage(messages, extractCompactionMessageText);
+  const source = message ? extractCompactionMessageText(message) : "";
   if (!source || source.length <= MAX_LATEST_USER_REQUEST_CHARS) {
     return source || undefined;
   }
@@ -109,8 +85,7 @@ export function formatRequiredAskContext(rawAsk: string): string {
   const contentBudget =
     MAX_REQUIRED_ASK_CONTEXT_CHARS - REQUIRED_ASK_CONTEXT_TRUNCATED_MARKER.length;
   const headBudget = Math.floor(contentBudget / 2);
-  const tailBudget = contentBudget - headBudget;
-  return `${truncateUtf16Safe(source, headBudget)}${REQUIRED_ASK_CONTEXT_TRUNCATED_MARKER}${sliceUtf16Safe(source, -tailBudget)}`;
+  return `${truncateUtf16Safe(source, headBudget)}${REQUIRED_ASK_CONTEXT_TRUNCATED_MARKER}${sliceUtf16Safe(source, -(contentBudget - headBudget))}`;
 }
 
 export function capCompactionSummary(
@@ -134,16 +109,17 @@ export function capCompactionSummary(
 export function fitCompactionSummary<T extends { summary: string }>(
   tokenBudget: number | undefined,
   render: (maxChars: number) => T | undefined,
+  maxChars = MAX_COMPACTION_SUMMARY_CHARS,
 ): Result<T, CompactionError> {
   const fits = (candidate: T) =>
     tokenBudget === undefined ||
     estimateStringChars(candidate.summary) / CHARS_PER_TOKEN_ESTIMATE <= tokenBudget;
-  const full = render(MAX_COMPACTION_SUMMARY_CHARS);
+  const full = render(maxChars);
   if (full && fits(full)) {
     return ok(full);
   }
   let low = 1;
-  let high = MAX_COMPACTION_SUMMARY_CHARS - 1;
+  let high = maxChars - 1;
   let fitted: T | undefined;
   while (low <= high) {
     const mid = Math.floor((low + high) / 2);
@@ -168,6 +144,8 @@ export function fitCompactionSummary<T extends { summary: string }>(
 }
 
 export interface CompactionSettings {
+  /** Persisted summary character ceiling; omission preserves the 16,000-character default. */
+  maxSummaryChars?: number;
   /** Enable automatic compaction decisions. */
   enabled: boolean;
   /** Tokens reserved for summary prompt and output. */
@@ -284,226 +262,6 @@ export function shouldCompact(
   return contextTokens > contextWindow - settings.reserveTokens;
 }
 
-export const IMAGE_BLOCK_TOKENS = 2_000;
-const IMAGE_BLOCK_CHARS = IMAGE_BLOCK_TOKENS * CHARS_PER_TOKEN_ESTIMATE;
-
-function countContentChars(
-  content: string | Array<{ type: string; content?: unknown; text?: string }>,
-): number {
-  const { text, omissionText } = getCompactionContent(content);
-  const images =
-    typeof content === "string" ? 0 : content.filter((block) => block.type === "image").length;
-  // Charge the largest role/separator even for mixed text. Any suppressed message's
-  // minimum 56-character charge also covers the serializer's single 55-character overflow.
-  const omissionChars = omissionText ? omissionText.length + "\n\n[Tool result]: ".length : 0;
-  return estimateStringChars(text) + images * IMAGE_BLOCK_CHARS + omissionChars;
-}
-
-/** Estimate token count for one message using a conservative character heuristic. */
-export function estimateTokens(message: AgentMessage): number {
-  if ("excludeFromContext" in message && message.excludeFromContext === true) {
-    return 0;
-  }
-  let chars = 0;
-
-  switch (message.role) {
-    case "assistant": {
-      for (const block of message.content) {
-        if (block.type === "text") {
-          chars += estimateStringChars(block.text);
-        } else if (block.type === "thinking") {
-          chars += estimateStringChars(block.thinking);
-        } else if (block.type === "toolCall") {
-          chars +=
-            estimateStringChars(block.name) +
-            estimateStringChars(stringifyCompactionValue(block.arguments));
-        }
-      }
-      break;
-    }
-    case "user": {
-      chars = countContentChars(message.content);
-      // User text is the baseline; charge the exact added source and sender label.
-      chars += estimateStringChars(formatCompactionUserLabel(message)) - "User".length;
-      break;
-    }
-    case "custom":
-    case "toolResult": {
-      chars = countContentChars(message.content);
-      break;
-    }
-    case "bashExecution": {
-      chars = estimateStringChars(message.command) + estimateStringChars(message.output);
-      break;
-    }
-    case "branchSummary":
-    case "compactionSummary": {
-      chars = estimateStringChars(message.summary);
-      break;
-    }
-  }
-
-  return Math.ceil(chars / CHARS_PER_TOKEN_ESTIMATE);
-}
-function isCutPointMessage(message: AgentMessage): boolean {
-  return message.role === "assistant" || isTurnStartMessage(message);
-}
-
-function isTurnStartMessage(message: AgentMessage): boolean {
-  const role = message.role;
-  return role === "custom"
-    ? !isRuntimeContextCarrier(message)
-    : role === "user" ||
-        role === "bashExecution" ||
-        role === "branchSummary" ||
-        role === "compactionSummary";
-}
-
-function isTurnStartEntry(entry: SessionTreeEntry): boolean {
-  const message = getMessageFromEntryForCompaction(entry);
-  return message ? isTurnStartMessage(message) : false;
-}
-
-/** Find the user-visible message that starts the turn containing an entry. */
-export function findTurnStartIndex(
-  entries: SessionTreeEntry[],
-  entryIndex: number,
-  startIndex: number,
-): number {
-  for (let i = entryIndex; i >= startIndex; i--) {
-    const entry = entries[i];
-    if (entry && isTurnStartEntry(entry)) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-interface CutPointResult {
-  /** Index of the first entry retained after compaction. */
-  firstKeptEntryIndex: number;
-  /** Index of the turn-start entry when the cut splits a turn, otherwise -1. */
-  turnStartIndex: number;
-  /** Whether the selected cut point splits an in-progress turn. */
-  isSplitTurn: boolean;
-}
-
-/** Automatic callers supply the remaining foreground budget and its message estimator. */
-interface CompactionRetentionBudget {
-  maxTokens: number;
-  reserveTokens: number;
-  estimateTokens: (message: AgentMessage) => number;
-}
-
-interface CompactionRetentionConstraints {
-  /** The run's source input; later internal updates do not replace its human ask. */
-  requestFromEntryId?: string;
-  /** An admitted, unprocessed user remains intact even before its budget is prepared. */
-  preserveFromEntryId?: string;
-  budget?: CompactionRetentionBudget;
-}
-
-/** Find the compaction cut point that keeps approximately the requested recent-token budget. */
-export function findCutPoint(
-  entries: SessionTreeEntry[],
-  startIndex: number,
-  endIndex: number,
-  keepRecentTokens: number,
-  constraints?: CompactionRetentionConstraints,
-): CutPointResult {
-  const retention = constraints?.budget;
-  // Projection validates persisted custom/branch timestamps even outside the
-  // retained tail. Keep that eager validation without storing every cut point.
-  let cutIndex: number | undefined;
-  let lastAllowedCut = endIndex - 1;
-  for (let i = startIndex; i < endIndex; i++) {
-    const entry = entries[i];
-    const message = entry ? getMessageFromEntryForCompaction(entry) : undefined;
-    if (entry && entry.id === constraints?.preserveFromEntryId) {
-      lastAllowedCut = i;
-    }
-    if (message && isCutPointMessage(message)) {
-      cutIndex = i;
-    }
-  }
-  if (cutIndex === undefined) {
-    return { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false };
-  }
-  let accumulatedTokens = 0;
-
-  // The latest valid cut also handles an oversized trailing tool result that
-  // exhausts the budget before the reverse walk reaches its preceding boundary.
-  for (let i = endIndex - 1; i >= startIndex; i--) {
-    const entry = entries[i];
-    if (!entry) {
-      continue;
-    }
-    const message = getMessageFromEntryForCompaction(entry);
-    if (!message) {
-      continue;
-    }
-    if (isCutPointMessage(message)) {
-      cutIndex = i;
-    }
-    accumulatedTokens += retention?.estimateTokens(message) ?? estimateTokens(message);
-    if (accumulatedTokens >= keepRecentTokens) {
-      break;
-    }
-  }
-  cutIndex = Math.min(cutIndex, lastAllowedCut);
-  if (retention) {
-    let retainedTokens = 0;
-    let fittingCut = endIndex;
-    let tailLimit = retention.maxTokens;
-    for (let i = endIndex - 1; i >= cutIndex; i--) {
-      const entry = entries[i];
-      const message = entry ? getMessageFromEntryForCompaction(entry) : undefined;
-      retainedTokens += message ? retention.estimateTokens(message) : 0;
-      if (retainedTokens > tailLimit) {
-        break;
-      }
-      if (i <= lastAllowedCut && message && isCutPointMessage(message)) {
-        if (fittingCut === endIndex) {
-          // The summary maximum is a reservation, not a minimum: small windows
-          // retain one complete atom and give the summary the remaining room.
-          tailLimit = Math.max(retainedTokens, retention.maxTokens - retention.reserveTokens);
-        }
-        fittingCut = i;
-      }
-    }
-    if (fittingCut === endIndex) {
-      return { firstKeptEntryIndex: endIndex, turnStartIndex: -1, isSplitTurn: false };
-    }
-    cutIndex = fittingCut;
-  }
-  while (cutIndex > startIndex) {
-    const prevEntry = entries[cutIndex - 1];
-    if (!prevEntry) {
-      break;
-    }
-    if (prevEntry.type === "compaction" || prevEntry.type === "reset") {
-      break;
-    }
-    // Metadata can follow the cut, but private persisted messages cannot become its boundary.
-    if (prevEntry.type === "message" || getMessageFromEntryForCompaction(prevEntry)) {
-      break;
-    }
-    cutIndex--;
-  }
-  const cutEntry = entries[cutIndex];
-  if (!cutEntry) {
-    throw new Error("compaction cut point does not reference a session entry");
-  }
-  const startsTurn = isTurnStartEntry(cutEntry);
-  const turnStartIndex = startsTurn ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
-
-  return {
-    firstKeptEntryIndex: cutIndex,
-    turnStartIndex,
-    isSplitTurn: !startsTurn && turnStartIndex !== -1,
-  };
-}
-
 const SUMMARIZATION_PROMPT = buildSummaryCheckpointPrompt({
   introduction:
     "The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.",
@@ -548,7 +306,7 @@ export async function generateSummary(
   model: Model,
   reserveTokens: number,
   apiKey: string | undefined,
-  headers?: Record<string, string>,
+  headers?: ModelRequestHeaders,
   signal?: AbortSignal,
   customInstructions?: string,
   previousSummary?: string,
@@ -604,9 +362,9 @@ export interface CompactionPreparation {
   /** Prefix messages summarized separately when compaction splits a turn. */
   turnPrefixMessages: AgentMessage[];
   isSplitTurn: boolean;
-  /** Run-owner selection is authoritative, including an empty pending request. */
-  requestState?: "unresolved" | "none";
-  /** Bounded request that the run owner will resume after compaction. */
+  /** Run-owner selection; absent for legacy callers that infer from transcript history. */
+  requestSelection?: { state: "unresolved"; request: string } | { state: "none" };
+  /** Bounded unresolved request projected for existing extension consumers. */
   latestUnresolvedUserRequest?: string;
   tokensBefore: number;
   /** Previous compaction summary used for iterative updates. */
@@ -635,7 +393,7 @@ export function prepareCompaction(
     return ok(undefined);
   }
 
-  let prevBoundaryIndex = pathEntries.findLastIndex(
+  const prevBoundaryIndex = pathEntries.findLastIndex(
     (entry) => entry?.type === "compaction" || entry?.type === "reset",
   );
 
@@ -670,7 +428,6 @@ export function prepareCompaction(
         return message ? [message] : [];
       });
       effectiveEntries = pathEntries.slice(prevBoundaryIndex + 1);
-      prevBoundaryIndex = -1;
     } else {
       boundaryStart = firstKeptEntryIndex >= 0 ? firstKeptEntryIndex : prevBoundaryIndex + 1;
     }
@@ -678,19 +435,49 @@ export function prepareCompaction(
   const boundaryEnd = effectiveEntries.length;
 
   const contextMessages = buildSessionContext(pathEntries).messages;
-  // An admitted request can have later internal updates. Without that identity,
-  // only the latest input is known to belong to this run; do not scan past an
-  // independent internal input and revive an older human task.
-  const requestEntryId = constraints?.requestFromEntryId ?? constraints?.preserveFromEntryId;
-  const requestScope = selectCompactionRequestMessages(pathEntries, requestEntryId);
-  if (!requestScope) {
+  // Without an admitted ID, only the latest input belongs to this run; do not revive older work.
+  const requestEntryId = constraints?.requestBoundary?.entryId;
+  const admittedIndex = requestEntryId
+    ? pathEntries.findIndex((entry) => entry.id === requestEntryId)
+    : -1;
+  const admittedEntry = pathEntries[admittedIndex];
+  // Recovery hydrates only the latest semantic window. A processed request may already
+  // be summarized there; unprocessed input must still exist verbatim.
+  const requestWasCompacted = Boolean(
+    requestEntryId &&
+    !admittedEntry &&
+    !constraints?.requestBoundary?.preserve &&
+    pathEntries[prevBoundaryIndex]?.type === "compaction",
+  );
+  if (
+    requestEntryId &&
+    !requestWasCompacted &&
+    (!admittedEntry || getMessageFromEntryForCompaction(admittedEntry)?.role !== "user")
+  ) {
     return err(
       new CompactionError("invalid_session", "Compaction cannot find the admitted request."),
     );
   }
-  const latestUnresolvedUserRequest = requestState
-    ? (extractLatestUserRequest(requestScope.messages) ??
-      (requestScope.hasRequestInput ? undefined : previousLatestUnresolvedUserRequest))
+  const latestInput = contextMessages.findLast((message) => message.role === "user");
+  const requestStartIndex = requestWasCompacted ? prevBoundaryIndex + 1 : admittedIndex;
+  const requestMessages =
+    requestStartIndex >= 0
+      ? pathEntries.slice(requestStartIndex).flatMap((entry) => {
+          const message = getMessageFromEntryForCompaction(entry);
+          return message ? [message] : [];
+        })
+      : latestInput
+        ? [latestInput]
+        : [];
+  const hasRequestInput = requestMessages.some((message) => message.role === "user");
+  const selectedRequest = requestState
+    ? (extractLatestUserRequest(requestMessages) ??
+      (hasRequestInput && !requestWasCompacted ? undefined : previousLatestUnresolvedUserRequest))
+    : undefined;
+  const requestSelection: CompactionPreparation["requestSelection"] = requestState
+    ? selectedRequest
+      ? { state: "unresolved", request: selectedRequest }
+      : { state: "none" }
     : undefined;
   const contextUsage = estimateContextTokens(contextMessages);
   const tokensBefore = contextUsage.tokens;
@@ -762,14 +549,8 @@ export function prepareCompaction(
     return ok(undefined);
   }
   const fileOps = createFileOps();
-  if (prevBoundaryIndex >= 0) {
-    const prevCompaction = effectiveEntries[prevBoundaryIndex];
-    if (prevCompaction?.type === "compaction" && !prevCompaction.fromHook) {
-      const details = parseCompactionDetails(prevCompaction.details);
-      if (details) {
-        mergeSummaryFileOperations(fileOps, details);
-      }
-    }
+  if (previousSummaryDetails) {
+    mergeSummaryFileOperations(fileOps, previousSummaryDetails);
   }
   for (const msg of messagesToSummarize) {
     extractFileOpsFromMessage(msg, fileOps);
@@ -785,8 +566,8 @@ export function prepareCompaction(
     messagesToSummarize,
     turnPrefixMessages,
     isSplitTurn: cutPoint.isSplitTurn,
-    ...(requestState ? { requestState } : {}),
-    ...(latestUnresolvedUserRequest ? { latestUnresolvedUserRequest } : {}),
+    ...(requestSelection ? { requestSelection } : {}),
+    ...(selectedRequest ? { latestUnresolvedUserRequest: selectedRequest } : {}),
     tokensBefore,
     previousSummary,
     previousSummaryDetails,
@@ -816,7 +597,7 @@ export async function compact(
   preparation: CompactionPreparation,
   model: Model,
   apiKey: string | undefined,
-  headers?: Record<string, string>,
+  headers?: ModelRequestHeaders,
   customInstructions?: string,
   signal?: AbortSignal,
   thinkingLevel?: ThinkingLevel,
@@ -864,10 +645,7 @@ export async function compact(
     messagesToSummarize.length > 0 || !summarizeTurnPrefix
       ? await summarize(messagesToSummarize, previousSummary)
       : ok<string, CompactionError>(
-          stripPreviousCompactionMetadata(
-            preparation.previousSummary,
-            preparation.previousSummaryDetails,
-          ) ?? "No prior history.",
+          previousSummaryWithoutFileOperations(preparation) ?? "No prior history.",
         );
   if (!historyResult.ok) {
     return err(historyResult.error);
@@ -897,23 +675,40 @@ export function compactWithoutSummary(
 ): Result<CompactionResult, CompactionError> {
   const droppedCount =
     preparation.messagesToSummarize.length + preparation.turnPrefixMessages.length;
-  const sourceAsk = preparation.isSplitTurn
-    ? formatRequiredAskContext(formatSplitTurnSourceAsk(preparation.turnPrefixMessages))
+  const sourceMessage = preparation.isSplitTurn
+    ? preparation.turnPrefixMessages.findLast(
+        (message): message is Extract<AgentMessage, { role: "user" }> =>
+          message.role === "user" && Boolean(extractCompactionMessageText(message)),
+      )
+    : undefined;
+  const sourceText = sourceMessage ? extractCompactionMessageText(sourceMessage) : "";
+  const sourceLabel = sourceMessage ? formatCompactionUserLabel(sourceMessage) : "User";
+  const sourceAsk = sourceMessage
+    ? formatRequiredAskContext(
+        sourceLabel === "User" ? sourceText : `[${sourceLabel}]: ${sourceText}`,
+      )
     : "";
-  // The notice and the already-bounded split-turn source ask are required; only the
-  // carried summary shrinks to fit.
+  // Keep the notice and bounded source ask; shrink only the carried summary.
   const requiredContext =
     `[${droppedCount} earlier message(s) were removed without a summary because summarization failed. The messages after this summary are verbatim; ask the user if older details matter.]\n\n` +
     (sourceAsk ? `## Original request of the current turn\n${JSON.stringify(sourceAsk)}\n\n` : "");
   return finalizeCompaction(
     preparation,
-    stripPreviousCompactionMetadata(
-      preparation.previousSummary,
-      preparation.previousSummaryDetails,
-    ) ?? "",
+    previousSummaryWithoutFileOperations(preparation) ?? "",
     "",
     requiredContext,
   );
+}
+
+// File metadata is re-merged by finalizeCompaction, so the carried summary drops its old copy.
+function previousSummaryWithoutFileOperations(preparation: CompactionPreparation) {
+  const { previousSummary, previousSummaryDetails } = preparation;
+  const previousFileOperations = previousSummaryDetails
+    ? formatFileOperations(previousSummaryDetails.readFiles, previousSummaryDetails.modifiedFiles)
+    : "";
+  return previousFileOperations && previousSummary?.endsWith(previousFileOperations)
+    ? previousSummary.slice(0, -previousFileOperations.length)
+    : previousSummary;
 }
 
 function finalizeCompaction(
@@ -922,6 +717,18 @@ function finalizeCompaction(
   latestContext: string,
   requiredContext = "",
 ): Result<CompactionResult, CompactionError> {
+  const previousRequest = preparation.previousSummaryDetails?.latestUnresolvedUserRequest;
+  const summaryWithoutPreviousRequest =
+    preparation.requestSelection !== undefined && previousRequest
+      ? (removeGeneratedCompactionSection(
+          historySummary,
+          `## Latest unresolved user request\n${JSON.stringify(previousRequest)}\n\n`,
+        ) ?? "")
+      : historySummary;
+  const reconciledHistorySummary =
+    preparation.requestSelection?.state === "none"
+      ? clearCompactionPendingAskSection(summaryWithoutPreviousRequest)
+      : summaryWithoutPreviousRequest;
   const { readFiles, modifiedFiles } = computeFileLists(preparation.fileOps);
   const fileOperations = formatFileOperations(readFiles, modifiedFiles);
   // Required prefix content survives fitting; only the history and split-turn context shrink.
@@ -930,37 +737,41 @@ function finalizeCompaction(
       ? `## Latest unresolved user request\n${JSON.stringify(preparation.latestUnresolvedUserRequest)}\n\n`
       : ""
   }`;
-  const fitted = fitCompactionSummary(preparation.summaryTokenBudget, (maxChars) => {
-    const requiredChars = fileOperations.length + requiredPrefix.length;
-    if (maxChars <= requiredChars + SUMMARY_TRUNCATED_MARKER.length) {
-      return undefined;
-    }
-    const preservedHistoryChars = Math.min(
-      historySummary.length,
-      Math.floor(
-        (preparation.summaryTokenBudget === undefined ? maxChars : maxChars - requiredChars) / 2,
-      ),
-    );
-    const latestContextBudget =
-      maxChars - requiredChars - SUMMARY_TRUNCATED_MARKER.length - preservedHistoryChars;
-    // Fitting must keep generated split-turn context beside required metadata,
-    // including its heading and loss marker when that context is shortened.
-    if (
-      preparation.summaryTokenBudget !== undefined &&
-      latestContext &&
-      latestContextBudget < TURN_CONTEXT_PREFIX.length + SUMMARY_TRUNCATED_MARKER.length + 1
-    ) {
-      return undefined;
-    }
-    const suffix = `${latestContextBudget > 0 ? capCompactionSummary(latestContext, latestContextBudget) : ""}${fileOperations}`;
-    return {
-      summary: `${requiredPrefix}${capCompactionSummary(
-        `${historySummary}${suffix}`,
-        maxChars - requiredPrefix.length,
-        suffix,
-      )}`,
-    };
-  });
+  const fitted = fitCompactionSummary(
+    preparation.summaryTokenBudget,
+    (maxChars) => {
+      const requiredChars = fileOperations.length + requiredPrefix.length;
+      if (maxChars <= requiredChars + SUMMARY_TRUNCATED_MARKER.length) {
+        return undefined;
+      }
+      const preservedHistoryChars = Math.min(
+        reconciledHistorySummary.length,
+        Math.floor(
+          (preparation.summaryTokenBudget === undefined ? maxChars : maxChars - requiredChars) / 2,
+        ),
+      );
+      const latestContextBudget =
+        maxChars - requiredChars - SUMMARY_TRUNCATED_MARKER.length - preservedHistoryChars;
+      // Fitting must keep generated split-turn context beside required metadata,
+      // including its heading and loss marker when that context is shortened.
+      if (
+        preparation.summaryTokenBudget !== undefined &&
+        latestContext &&
+        latestContextBudget < TURN_CONTEXT_PREFIX.length + SUMMARY_TRUNCATED_MARKER.length + 1
+      ) {
+        return undefined;
+      }
+      const suffix = `${latestContextBudget > 0 ? capCompactionSummary(latestContext, latestContextBudget) : ""}${fileOperations}`;
+      return {
+        summary: `${requiredPrefix}${capCompactionSummary(
+          `${reconciledHistorySummary}${suffix}`,
+          maxChars - requiredPrefix.length,
+          suffix,
+        )}`,
+      };
+    },
+    preparation.settings.maxSummaryChars,
+  );
   if (!fitted.ok) {
     return fitted;
   }
@@ -978,4 +789,3 @@ function finalizeCompaction(
     } as CompactionDetails,
   });
 }
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

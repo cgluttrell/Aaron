@@ -1,5 +1,5 @@
+import { createHmac } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
 import type { Static } from "typebox";
 import {
   GATEWAY_CLIENT_CAPS,
@@ -23,6 +23,7 @@ import {
   type AttachedChatWorkContext,
 } from "../../chat/work-context.js";
 import type { SessionGoalOperation } from "../../config/sessions/goals-operations.js";
+import { loadChatRequestIdentityKeyAsync } from "../../infra/device-identity-async.js";
 import type { InputProvenance } from "../../sessions/input-provenance.js";
 import {
   isProgressCardRefreshInputProvenance,
@@ -32,6 +33,7 @@ import {
   readProviderReviewAcknowledgment,
   type ProviderReviewAcknowledgment,
 } from "../../sessions/provider-review.js";
+import { REALTIME_VOICE_AGENT_CONSULT_TOOL_NAME } from "../../talk/agent-consult-tool.js";
 import {
   isBrowserCopilotClient,
   isBrowserOperatorUiClient,
@@ -40,6 +42,7 @@ import {
 import type { ChatAttachment } from "../chat-attachments.js";
 import { sanitizeChatSendMessageInput } from "../chat-input-sanitize.js";
 import { hasGatewayAdminScope } from "../operator-scopes.js";
+import { readQueuedChatInputAdmission } from "../queued-chat-input-admission.js";
 import { normalizeRpcAttachmentsToChatAttachments } from "./attachment-normalize.js";
 import { normalizeChatHumanMentions } from "./chat-human-mentions.js";
 import {
@@ -61,6 +64,7 @@ type ChatSendRequestParams = Omit<
 };
 
 export type NormalizedChatSendRequest = {
+  normalizeThinkingLevelOverride?: boolean;
   providerReviewAcknowledgment?: ProviderReviewAcknowledgment;
   goalOperation?: SessionGoalOperation & { action: "start" | "resume" };
   chatSendReceivedAtMs: number;
@@ -78,11 +82,22 @@ export type NormalizedChatSendRequest = {
   normalizedAttachments: ChatAttachment[];
   rawMessage: string;
   /** Submitted annotation identity is immutable even when profile aliases later merge. */
-  requestIdentity: string;
+  requestIdentity?: string;
   mentions?: HumanMention[];
   workContext?: AttachedChatWorkContext;
   reconnectResumeRequested: boolean;
 };
+
+/** Talk settings are machine preferences, not user commands for a particular model. */
+function shouldNormalizeTalkThinking(
+  request: Pick<NormalizedChatSendRequest, "p" | "systemInputProvenance">,
+): boolean {
+  return (
+    request.p.thinking !== undefined &&
+    request.systemInputProvenance?.kind === "internal_system" &&
+    request.systemInputProvenance.sourceTool === REALTIME_VOICE_AGENT_CONSULT_TOOL_NAME
+  );
+}
 
 type NormalizeChatSendRequestResult =
   | { ok: true; value: NormalizedChatSendRequest }
@@ -99,6 +114,10 @@ export function normalizeChatSendRequest(params: {
   const chatSendReceivedAtMs = performance.now();
   const reject = (error: string) => ({ ok: false as const, error });
   const client = params.client;
+  const recoveredInput =
+    typeof params.params.idempotencyKey === "string"
+      ? readQueuedChatInputAdmission(params.params.idempotencyKey)
+      : undefined;
   const clientInfo = client?.connect?.client;
   const supportsTaskSuggestions =
     isOperatorUiClient(clientInfo) &&
@@ -282,14 +301,12 @@ export function normalizeChatSendRequest(params: {
   const modelMessage = workContext
     ? [rawMessage, formatChatWorkContext(workContext.snapshot)].filter(Boolean).join("\n\n")
     : rawMessage;
-  const requestIdentity = sha256Hex(
-    JSON.stringify([
-      p.message,
-      p.mentions?.map(({ profileId, start, end }) => [profileId, start, end]) ?? [],
-      ...(workContext ? [workContext.snapshot] : []),
-      ...(providerReview ? [providerReview.review.id, providerReview.target.sessionId] : []),
-    ]),
-  );
+  const requestInput = JSON.stringify([
+    p.message,
+    p.mentions?.map(({ profileId, start, end }) => [profileId, start, end]) ?? [],
+    ...(workContext ? [workContext.snapshot] : []),
+    ...(providerReview ? [providerReview.review.id, providerReview.target.sessionId] : []),
+  ]);
 
   const value: NormalizedChatSendRequest = {
     chatSendReceivedAtMs,
@@ -304,6 +321,7 @@ export function normalizeChatSendRequest(params: {
     inboundMessage: modelMessage,
     ...(workContext ? { workContext } : {}),
     systemInputProvenance,
+    normalizeThinkingLevelOverride: shouldNormalizeTalkThinking({ p, systemInputProvenance }),
     systemProvenanceReceipt,
     suppressCommandInterpretation: commandInterpretationSuppressed,
     toolBindings: p.toolBindings,
@@ -311,23 +329,39 @@ export function normalizeChatSendRequest(params: {
     turnKind,
     normalizedAttachments,
     rawMessage: modelMessage,
-    requestIdentity,
     ...(mentions.value ? { mentions: mentions.value } : {}),
     reconnectResumeRequested: controlUiReconnectResume.resumeRequested,
   };
-  if (p.intent && !params.goalResume) {
-    const goalStart = {
-      action: "start" as const,
-      operationId: p.idempotencyKey,
-      issuedAtMs: p.intent.issuedAtMs,
-      objective: p.message,
-    };
-    return fingerprintSessionGoalRequest([p, hasGatewayAdminScope(client)]).then(
-      (requestFingerprint) => ({
-        ok: true,
-        value: { ...value, goalOperation: { ...goalStart, requestFingerprint } },
-      }),
-    );
+  if (stopCommand) {
+    return { ok: true, value };
   }
-  return { ok: true, value };
+  if (recoveredInput) {
+    // Approved text may differ from the submitted bytes; retries keep their original identity.
+    const requestIdentity = recoveredInput.target.message["__openclaw"]?.chatRequestIdentity;
+    return {
+      ok: true,
+      value: { ...value, ...(typeof requestIdentity === "string" ? { requestIdentity } : {}) },
+    };
+  }
+  return loadChatRequestIdentityKeyAsync().then((key) => {
+    // A keyed verifier survives redaction without storing an offline prompt digest.
+    const request: NormalizedChatSendRequest = key
+      ? { ...value, requestIdentity: createHmac("sha256", key).update(requestInput).digest("hex") }
+      : value;
+    if (p.intent && !params.goalResume) {
+      const goalStart = {
+        action: "start" as const,
+        operationId: p.idempotencyKey,
+        issuedAtMs: p.intent.issuedAtMs,
+        objective: p.message,
+      };
+      return fingerprintSessionGoalRequest([p, hasGatewayAdminScope(client)]).then(
+        (requestFingerprint) => ({
+          ok: true,
+          value: { ...request, goalOperation: { ...goalStart, requestFingerprint } },
+        }),
+      );
+    }
+    return { ok: true as const, value: request };
+  });
 }

@@ -1,20 +1,16 @@
-import type { DatabaseSync } from "node:sqlite";
-import { getSqliteWorkerStateIntegrityAdmission } from "../infra/sqlite-worker-state-context.js";
-import { assertExistingOpenClawStateRuntimeSchema } from "../state/openclaw-state-db-existing-schema.js";
 import type {
   WorkerOperationHandlers,
   WorkerWriteOperationContext,
 } from "../state/worker-operation-registry.js";
 import { applyExecAuthorizationCommit } from "./exec-approvals-authorization.kernel.js";
-import { resolveExecApprovalsDisplayPath } from "./exec-approvals-config.js";
 import type {
   ExecAuthorizationCommitInput,
   ExecAuthorizationCommitOutcome,
 } from "./exec-approvals-contracts.js";
 import type { ExecApprovalsSnapshot } from "./exec-approvals-core.js";
-import { assertNoPendingLegacyExecApprovals } from "./exec-approvals-migration-gate.js";
 import { execPolicyMutationOperations } from "./exec-approvals-mutation.worker.js";
 import { assertExecApprovalsHostPolicyUnchanged } from "./exec-approvals-policy.js";
+import { execApprovalsPublication } from "./exec-approvals-publication.js";
 import { execApprovalRetirementOperations } from "./exec-approvals-retirement.worker.js";
 import {
   snapshotFromExecApprovalsDatabase,
@@ -24,10 +20,14 @@ import {
   snapshotFromExecApprovalsRow,
   writeExecApprovalsConfigRow,
 } from "./exec-approvals-sqlite.js";
-import { requestSqliteWorkerOperationAdmission } from "./sqlite-worker-operation-admission.js";
+import type { EngineConnection } from "./sql-connection.js";
+import {
+  deferSqliteWorkerCommitReceipt,
+  requestSqliteWorkerOperationAdmission,
+} from "./sqlite-worker-operation-admission.js";
 
 function applyAuthorizationBatch(
-  db: DatabaseSync,
+  db: EngineConnection,
   initial: ExecApprovalsSnapshot,
   items: readonly ExecAuthorizationCommitInput[],
 ) {
@@ -35,37 +35,35 @@ function applyAuthorizationBatch(
   const outcomes = items.map((item): ExecAuthorizationCommitOutcome => {
     let next: ReturnType<typeof applyExecAuthorizationCommit>;
     try {
-      next = applyExecAuthorizationCommit(structuredClone(current.file), item);
+      next = applyExecAuthorizationCommit(current.file, item);
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : String(error) };
     }
-    if (next !== null) {
-      assertExecApprovalsHostPolicyUnchanged(current.file, next);
+    if (next !== null || item.requireCommit) {
       try {
-        assertExecApprovalsMutationAllowed({ db, current: current.file, next });
+        assertExecApprovalsMutationAllowed({
+          db,
+          current: current.file,
+          next: next ?? current.file,
+          ...(item.requireCommit ? { agentId: item.agentId } : {}),
+        });
       } catch (error) {
         if (!(error instanceof ExecApprovalsMutationFencedError)) {
           throw error;
         }
         return { ok: false, message: error.message };
       }
+    }
+    if (next !== null) {
+      assertExecApprovalsHostPolicyUnchanged(current.file, next);
       const raw = serializeExecApprovals(next);
       if (!current.exists || current.raw !== raw) {
         current = snapshotFromExecApprovalsRow({ path: current.path, row: { raw_json: raw } });
       }
     }
-    return { ok: true, snapshot: current };
+    return { ok: true, file: current.file };
   });
   return { snapshot: current, outcomes };
-}
-
-function publishMissingIntegrityProof(db: DatabaseSync, pathname: string): void {
-  const integrity = getSqliteWorkerStateIntegrityAdmission();
-  if (integrity && Atomics.load(new BigInt64Array(integrity.proof), 0) === -1n) {
-    // A warm worker can retain its handle across epochs. Verify on that worker
-    // before the caller prepares a launch guard; preparation itself stays SQL-free.
-    assertExistingOpenClawStateRuntimeSchema(db, pathname, integrity, "verify");
-  }
 }
 
 export function commitExecAuthorizationsInWorker(
@@ -73,37 +71,50 @@ export function commitExecAuthorizationsInWorker(
   context: WorkerWriteOperationContext,
 ): ExecAuthorizationCommitOutcome[] {
   const options = context.stateOptions();
-  assertNoPendingLegacyExecApprovals({ env: options.env });
-  const displayPath = resolveExecApprovalsDisplayPath(options.env);
   const mayWrite = input.items.some(
     (item) =>
       item.matches.length > 0 ||
+      item.requireCommit === true ||
       (item.allowAlwaysDecision !== undefined && item.allowAlwaysDecision.kind !== "one-shot"),
   );
   if (!mayWrite) {
-    const { db, path } = context.open();
-    publishMissingIntegrityProof(db, path);
+    const { db } = context.open();
     return applyAuthorizationBatch(
       db,
-      snapshotFromExecApprovalsDatabase(db, displayPath),
+      snapshotFromExecApprovalsDatabase(db, options.env),
       input.items,
     ).outcomes;
   }
   return context.write(
-    ({ db, path }) => {
-      publishMissingIntegrityProof(db, path);
+    ({ db }) => {
       requestSqliteWorkerOperationAdmission({ stage: "transaction", facts: undefined });
-      const current = snapshotFromExecApprovalsDatabase(db, displayPath);
-      const committed = applyAuthorizationBatch(db, current, input.items);
-      if (committed.snapshot.raw !== current.raw) {
-        writeExecApprovalsConfigRow({
-          db,
-          file: committed.snapshot.file,
-          raw: committed.snapshot.raw ?? undefined,
-        });
-      }
+      const captured = execApprovalsPublication.capture(db, () => {
+        const current = snapshotFromExecApprovalsDatabase(db, options.env);
+        const committed = applyAuthorizationBatch(db, current, input.items);
+        if (committed.snapshot.raw !== current.raw) {
+          writeExecApprovalsConfigRow({
+            db,
+            file: committed.snapshot.file,
+            raw: committed.snapshot.raw ?? undefined,
+            change: input.items.some(
+              (item, index) =>
+                committed.outcomes[index]?.ok &&
+                item.allowAlwaysDecision &&
+                item.allowAlwaysDecision.kind !== "one-shot",
+            )
+              ? "policy"
+              : "usage",
+          });
+        }
+        return committed;
+      });
       requestSqliteWorkerOperationAdmission({ stage: "commit", facts: undefined });
-      return committed.outcomes;
+      deferSqliteWorkerCommitReceipt(
+        db,
+        { execFacts: execApprovalsPublication.bound(captured.receipt) },
+        captured.receipt.facts.size ? "commit" : "settlement",
+      );
+      return captured.result.outcomes;
     },
     { operationLabel: "exec-approvals.commit-authorizations" },
   );

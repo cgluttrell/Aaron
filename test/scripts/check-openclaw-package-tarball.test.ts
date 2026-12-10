@@ -809,7 +809,7 @@ syncBuiltinESMExports();
       inventory: ["dist/managed-handoff-runtime.mjs"],
       files: {
         "dist/managed-handoff-runtime.mjs":
-          'new URL("./node_modules/koffi/indirect.cjs", import.meta.url);\n',
+          'new URL("./node_modules/@openclaw/proc-safe/dist/identity.js", import.meta.url);\n',
       },
       options: { pack: "pnpm", postinstall: true },
       status: 0,
@@ -819,11 +819,12 @@ syncBuiltinESMExports();
       name: "rejects a handoff static import of the unpackaged native runtime",
       inventory: ["dist/managed-handoff-runtime.mjs"],
       files: {
-        "dist/managed-handoff-runtime.mjs": 'import "./node_modules/koffi/indirect.cjs";\n',
+        "dist/managed-handoff-runtime.mjs":
+          'import "./node_modules/@openclaw/proc-safe/dist/identity.js";\n',
       },
       status: "nonzero",
       stderr: [
-        "dist/managed-handoff-runtime.mjs imports missing dist/node_modules/koffi/indirect.cjs",
+        "dist/managed-handoff-runtime.mjs imports missing dist/node_modules/@openclaw/proc-safe/dist/identity.js",
       ],
     },
     {
@@ -1102,6 +1103,23 @@ syncBuiltinESMExports();
       status: "nonzero",
       stderr: [
         "package tarball contains npm-excluded entries: node_modules/example/node_modules/extra/package.json",
+      ],
+    },
+    {
+      name: "accepts registry Ciao when Bonjour imports its package root",
+      files: { "dist/index.js": 'export const load = () => import("@homebridge/ciao");\n' },
+      options: { packageJson: { dependencies: { "@homebridge/ciao": "1.3.12" } } },
+      status: 0,
+    },
+    {
+      name: "rejects registry Ciao when Bonjour imports its patched native entry",
+      files: {
+        "dist/index.js": 'export const load = () => import("@homebridge/ciao/native.js");\n',
+      },
+      options: { packageJson: { dependencies: { "@homebridge/ciao": "1.3.12" } } },
+      status: "nonzero",
+      stderr: [
+        "package.json dependencies.@homebridge/ciao must be listed in bundleDependencies because its patched runtime must not be replaced by the registry package",
       ],
     },
     {

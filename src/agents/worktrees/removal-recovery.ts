@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { normalizeGitPathForFilesystem } from "../../infra/git-exec.js";
 import { withGitProcessOperation } from "../../process/spawn-diagnostics.js";
-import { withWorktreeAllocationLease, type WorktreeAllocationGuard } from "./allocation.js";
+import { withWorktreeMutationLease, type WorktreeAllocationGuard } from "./allocation.js";
 import { withWorktreeGitConfig } from "./checkout-git-config.js";
 import { lockState } from "./git-lock.js";
 import { rawPathStat, splitNullBuffer } from "./git-path-inventory.js";
@@ -21,9 +21,9 @@ import {
   withExactStateGitLocks,
 } from "./removal-git.js";
 import { createRemovalRecoveryInventory } from "./removal-recovery-inventory.js";
+import { resolveRepository } from "./repository-paths.js";
 import { captureWorktreeRunEndContext } from "./run-end-lifecycle.js";
 import { abortWorktreeRemoval, claimWorktreeRemoval } from "./run-lease.js";
-import { resolveRepository } from "./service-preparation.js";
 import type { WorktreeWorkerAuthority } from "./types.js";
 
 const preserved = (reason: string) =>
@@ -35,10 +35,10 @@ const preserved = (reason: string) =>
  */
 export async function recoverManagedWorktreeRemoval(
   params: { id: string; snapshot: string; signal?: AbortSignal; commitGuard?: () => void },
-  context: { env: NodeJS.ProcessEnv; now: () => number },
+  context: { env: NodeJS.ProcessEnv },
 ) {
   return await withGitProcessOperation("worktree.recovery", () =>
-    withWorktreeAllocationLease({ ...params, env: context.env }, async (guard) =>
+    withWorktreeMutationLease({ ...params, env: context.env }, async (guard) =>
       recoverRemovalWithAllocation({ ...params, ...guard, ...context }),
     ),
   );
@@ -48,7 +48,6 @@ async function recoverRemovalWithAllocation(params: {
   id: string;
   snapshot: string;
   env: NodeJS.ProcessEnv;
-  now: () => number;
   signal?: AbortSignal;
   commitGuard?: () => void;
   workerAuthority?: WorktreeWorkerAuthority;
@@ -537,7 +536,7 @@ async function recoverRemovalWithAllocation(params: {
     await updateRegistryWorktree(
       params.env,
       record.id,
-      { removedAt: record.removedAt ?? params.now() },
+      { removedAt: record.removedAt ?? Date.now() },
       {
         assertCurrent,
         removalToken: token,

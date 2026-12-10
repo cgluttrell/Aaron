@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Model } from "../llm/types.js";
 import { dedupeByKey } from "../shared/dedupe-by-key.js";
 import { runtimeAuthMetadataState } from "./auth-profiles/runtime-snapshot-owner.js";
-import { modelCatalogRouteVariantKey, modelCatalogRowToEntry } from "./model-catalog-entry.js";
+import { modelCatalogRouteVariantKey } from "./model-catalog-entry.js";
 import { compareModelCatalogEntries } from "./model-catalog-order.js";
 import type { ModelCatalogSnapshot } from "./model-catalog.types.js";
 import { createModelCatalogIdentityKeyResolver } from "./openai-model-routes.js";
@@ -118,17 +118,16 @@ export function filterPreparedProviderCatalog(
   catalog: ModelCatalogSnapshot,
   includesProvider: (provider: string) => boolean,
 ): ModelCatalogSnapshot {
+  const includes = (entry: { provider: string }) => includesProvider(entry.provider);
   return {
     ...catalog,
-    entries: catalog.entries.filter((entry) => includesProvider(entry.provider)),
-    routeVariants: catalog.routeVariants.filter((entry) => includesProvider(entry.provider)),
-    staticEntries: catalog.staticEntries?.filter((entry) => includesProvider(entry.provider)),
+    entries: catalog.entries.filter(includes),
+    routeVariants: catalog.routeVariants.filter(includes),
+    staticEntries: catalog.staticEntries?.filter(includes),
     acceptedDiscoveryOrigins: catalog.acceptedDiscoveryOrigins?.filter(({ provider }) =>
       includesProvider(provider),
     ),
-    providerOutcomes: catalog.providerOutcomes?.filter((outcome) =>
-      includesProvider(outcome.provider),
-    ),
+    providerOutcomes: catalog.providerOutcomes?.filter(includes),
     nativeProviderOutcomes: filterNativeModelCatalogScopes(
       catalog.nativeProviderOutcomes,
       includesProvider,
@@ -171,6 +170,7 @@ export function mergePreparedModelCatalogInventory(
   const outcomes = [...(before?.providerOutcomes ?? []), ...(catalog.providerOutcomes ?? [])];
   return {
     ...discovered,
+    ...(previous?.fullProviderDiscovery ? { fullProviderDiscovery: true as const } : {}),
     catalog: {
       ...catalog,
       entries: [...(before?.entries ?? []), ...catalog.entries],
@@ -200,9 +200,8 @@ export function prepareModelCatalogPublication(
     | undefined,
   auth: PreparedModelCatalogAuth,
   normalizeProvider: (provider: string) => string,
-  hookRows: ReadonlyMap<string, ReadonlySet<string>>,
 ): Pick<PreparedModelCatalogInventory, "catalog" | "discoveryOrigins" | "runtimeModels"> & {
-  legacyRows: ReadonlyMap<string, ReadonlySet<string>>;
+  legacyProviders: ReadonlySet<string>;
 } {
   // Provider discovery publishes provider rows; the inventory owner merges native observations.
   const catalog: ModelCatalogSnapshot = {
@@ -218,51 +217,20 @@ export function prepareModelCatalogPublication(
   const discoveryOrigins = (catalog.providerOutcomes ?? [])
     .filter((outcome) => outcome.status === "ready")
     .map(({ provider, profileId }) => ({ provider: normalizeProvider(provider), profileId }));
-  const identityKey = createModelCatalogIdentityKeyResolver();
-  const rowKey = (entry: ModelCatalogSnapshot["entries"][number]) =>
-    modelCatalogRouteVariantKey(
-      entry,
-      identityKey({ provider: normalizeProvider(entry.provider), id: entry.id }),
-    );
-  const acceptedRows = new Map<string, Set<string>>();
-  for (const [owner, keys] of hookRows) {
-    const provider = normalizeProvider(owner);
-    const accepted = acceptedRows.get(provider) ?? new Set<string>();
-    for (const key of keys) {
-      accepted.add(key);
-    }
-    acceptedRows.set(provider, accepted);
-  }
   const outcomeProviders = new Set(
     catalog.providerOutcomes?.map((outcome) => normalizeProvider(outcome.provider)),
   );
-  const legacyRows = new Map<string, Set<string>>();
-  for (const entry of [...catalog.entries, ...catalog.routeVariants]) {
-    const provider = normalizeProvider(entry.provider);
-    const key = rowKey(entry);
-    if (outcomeProviders.has(provider) || !acceptedRows.get(provider)?.has(key)) {
-      continue;
-    }
-    const keys = legacyRows.get(provider) ?? new Set<string>();
-    keys.add(key);
-    legacyRows.set(provider, keys);
-  }
+  const legacyProviders = new Set(
+    catalog.entries
+      .map((entry) => normalizeProvider(entry.provider))
+      .filter((provider) => !outcomeProviders.has(provider)),
+  );
   if (failed.length === 0) {
     catalog.acceptedDiscoveryOrigins = discoveryOrigins;
-    return { catalog, discoveryOrigins, runtimeModels, legacyRows };
+    return { catalog, discoveryOrigins, runtimeModels, legacyProviders };
   }
   const previous = inventory?.catalog;
   const previousAuth = previous && getPreparedModelFullCatalogAuth(previous);
-  const previousLegacyRows = new Map<string, Set<string>>();
-  for (const entry of [...(previous?.entries ?? []), ...(previous?.routeVariants ?? [])]) {
-    const provider = normalizeProvider(entry.provider);
-    const key = rowKey(entry);
-    if (!entry.nativeRuntime && inventory?.providers.get(provider)?.legacyRows?.has(key)) {
-      const keys = previousLegacyRows.get(provider) ?? new Set<string>();
-      keys.add(key);
-      previousLegacyRows.set(provider, keys);
-    }
-  }
   const starterProviders = new Set(
     failed
       .map(({ provider }) => normalizeProvider(provider))
@@ -277,7 +245,7 @@ export function prepareModelCatalogPublication(
       const previousOrigins = inventory?.discoveryOrigins.filter(
         (candidate) => normalizeProvider(candidate.provider) === provider,
       );
-      const hasLegacyInventory = Boolean(previousLegacyRows.get(provider)?.size);
+      const hasLegacyInventory = inventory?.providers.get(provider)?.legacyAcquired === true;
       if (
         discoveryOrigins.some((origin) => origin.provider === provider) ||
         // A completed legacy acquisition can retain rows without claiming live discovery.
@@ -300,14 +268,9 @@ export function prepareModelCatalogPublication(
         : [];
     }),
   );
-  const discoveredRetainedProviders = new Set(
-    [...retainedProviders].filter((provider) =>
-      inventory?.discoveryOrigins.some((origin) => normalizeProvider(origin.provider) === provider),
-    ),
-  );
-  for (const [provider, keys] of previousLegacyRows) {
-    if (retainedProviders.has(provider) && !discoveredRetainedProviders.has(provider)) {
-      legacyRows.set(provider, keys);
+  for (const provider of retainedProviders) {
+    if (inventory?.providers.get(provider)?.legacyAcquired) {
+      legacyProviders.add(provider);
     }
   }
   const retain = (
@@ -317,16 +280,10 @@ export function prepareModelCatalogPublication(
       entry: ModelCatalogSnapshot["entries"][number],
     ) => string = createModelCatalogIdentityKeyResolver(),
   ) =>
+    // A failed refresh keeps the provider's last-good view, including its configured overlays.
     dedupeByKey(
       [
-        ...current.filter(
-          (entry) =>
-            !discoveredRetainedProviders.has(normalizeProvider(entry.provider)) &&
-            !(
-              retainedProviders.has(normalizeProvider(entry.provider)) &&
-              legacyRows.get(normalizeProvider(entry.provider))?.has(rowKey(entry))
-            ),
-        ),
+        ...current.filter((entry) => !retainedProviders.has(normalizeProvider(entry.provider))),
         ...starters
           .filter((entry) => !retainedProviders.has(normalizeProvider(entry.provider)))
           .map((entry) =>
@@ -334,18 +291,29 @@ export function prepareModelCatalogPublication(
           ),
         ...retained.filter(
           (entry) =>
-            !entry.nativeRuntime &&
-            retainedProviders.has(normalizeProvider(entry.provider)) &&
-            (discoveredRetainedProviders.has(normalizeProvider(entry.provider)) ||
-              legacyRows.get(normalizeProvider(entry.provider))?.has(rowKey(entry))),
+            !entry.nativeRuntime && retainedProviders.has(normalizeProvider(entry.provider)),
         ),
       ],
       key,
     ).toSorted(compareModelCatalogEntries);
   // Route dedupe follows another round of normalization callbacks; acquire its policy afresh.
   const routeKeyOf = createModelCatalogIdentityKeyResolver();
+  const providerOutcomes: NonNullable<ModelCatalogSnapshot["providerOutcomes"]>[number][] = [];
+  for (const outcome of catalog.providerOutcomes ?? []) {
+    const accepted = previous?.providerOutcomes?.find(
+      (candidate) => candidate.provider === outcome.provider,
+    );
+    providerOutcomes.push(
+      outcome.status !== "ready" &&
+        retainedProviders.has(normalizeProvider(outcome.provider)) &&
+        accepted?.listedModelIds !== undefined
+        ? { ...outcome, listedModelIds: accepted.listedModelIds }
+        : outcome,
+    );
+  }
   const published: ModelCatalogSnapshot = {
     ...catalog,
+    providerOutcomes,
     entries: retain(catalog.entries, previous?.entries ?? []),
     routeVariants: retain(catalog.routeVariants, previous?.routeVariants ?? [], (entry) =>
       JSON.stringify([routeKeyOf(entry), entry.api, entry.baseUrl, entry.nativeRuntime]),
@@ -354,29 +322,12 @@ export function prepareModelCatalogPublication(
   };
   setPreparedModelFullCatalogAuth(published, auth);
   const publishedRuntimeModels = new Map(
-    [...runtimeModels].filter(
-      ([provider]) => !discoveredRetainedProviders.has(normalizeProvider(provider)),
-    ),
+    [...runtimeModels].filter(([provider]) => !retainedProviders.has(normalizeProvider(provider))),
   );
   for (const [provider, models] of inventory?.runtimeModels ?? []) {
     const normalized = normalizeProvider(provider);
-    if (discoveredRetainedProviders.has(normalized)) {
+    if (retainedProviders.has(normalized)) {
       publishedRuntimeModels.set(provider, models);
-    } else if (retainedProviders.has(normalized)) {
-      publishedRuntimeModels.set(
-        provider,
-        dedupeByKey(
-          [
-            ...(publishedRuntimeModels.get(provider) ?? []).filter(
-              (model) => !legacyRows.get(normalized)?.has(rowKey(modelCatalogRowToEntry(model))),
-            ),
-            ...models.filter((model) =>
-              legacyRows.get(normalized)?.has(rowKey(modelCatalogRowToEntry(model))),
-            ),
-          ],
-          (model) => rowKey(modelCatalogRowToEntry(model)),
-        ),
-      );
     }
   }
   published.acceptedDiscoveryOrigins = [
@@ -388,7 +339,7 @@ export function prepareModelCatalogPublication(
   return {
     catalog: published,
     runtimeModels: publishedRuntimeModels,
-    legacyRows,
+    legacyProviders,
     discoveryOrigins: published.acceptedDiscoveryOrigins,
   };
 }

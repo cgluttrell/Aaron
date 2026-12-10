@@ -1,86 +1,12 @@
-import http from "node:http";
-import { json } from "node:stream/consumers";
 import { afterEach, expect, it, vi } from "vitest";
 import { createDeferred } from "../../test/helpers/promise.js";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import * as logger from "../logger.js";
 import { createTestGatewayScheduler } from "../test-utils/gateway-scheduler-clock.js";
-import { acquireTestPortBlock } from "../test-utils/port-claims.js";
+import { startMcpLifecycleServer } from "./agent-bundle-mcp-lifecycle.test-support.js";
 import { createSessionMcpRuntimeManager } from "./agent-bundle-mcp-manager.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
-
-async function startMcpLifecycleServer(options: {
-  toolName: string;
-  onDelete?: (endpoint: string) => Promise<void>;
-  onList?: (endpoint: string) => Promise<void>;
-  text: (endpoint: string) => string;
-}) {
-  let initialized = 0;
-  const handle = async (request: http.IncomingMessage, response: http.ServerResponse) => {
-    const endpoint = request.url ?? "/";
-    if (request.method === "DELETE") {
-      await options.onDelete?.(endpoint);
-      response.writeHead(200).end();
-      return;
-    }
-    if (request.method !== "POST") {
-      response.writeHead(405).end();
-      return;
-    }
-    const message = (await json(request)) as {
-      id?: string | number;
-      method: string;
-      params?: { protocolVersion?: string };
-    };
-    let result;
-    if (message.method === "initialize") {
-      response.setHeader("mcp-session-id", String(++initialized));
-      result = {
-        protocolVersion: message.params?.protocolVersion,
-        capabilities: { tools: {} },
-        serverInfo: { name: "lifecycle-proof", version: "1" },
-      };
-    } else if (message.method === "tools/list") {
-      await options.onList?.(endpoint);
-      result = { tools: [{ name: options.toolName, inputSchema: { type: "object" } }] };
-    } else if (message.method === "tools/call") {
-      result = { content: [{ type: "text", text: options.text(endpoint) }] };
-    }
-    if (!result) {
-      response.writeHead(202).end();
-      return;
-    }
-    response.setHeader("content-type", "application/json");
-    response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
-  };
-  const server = http.createServer((request, response) => {
-    void handle(request, response).catch(() => response.writeHead(500).end());
-  });
-  const portClaim = await acquireTestPortBlock({ offsets: [0] });
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(portClaim.port, "127.0.0.1", () => resolve());
-    });
-  } catch (error) {
-    await portClaim.release();
-    throw error;
-  }
-  return {
-    url: `http://127.0.0.1:${portClaim.port}`,
-    close: async () => {
-      server.closeAllConnections();
-      try {
-        await new Promise<void>((resolve, reject) => {
-          server.close((error) => (error ? reject(error) : resolve()));
-        });
-      } finally {
-        await portClaim.release();
-      }
-    },
-  };
-}
 
 it("reacquires MCP tools after a failed server's DELETE times out beside a healthy server", async () => {
   const deleteStarted = createDeferred();

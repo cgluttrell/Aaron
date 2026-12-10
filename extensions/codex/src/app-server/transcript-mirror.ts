@@ -6,20 +6,16 @@ import {
   type AgentMessage,
   type EmbeddedRunAttemptParamsV2 as EmbeddedRunAttemptParams,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { createNativeSessionBindingAuthority } from "openclaw/plugin-sdk/agent-harness-session-runtime";
+import { createNativeSessionBindingScope } from "openclaw/plugin-sdk/agent-harness-session-runtime";
 import type {
   TranscriptEntryAnchor,
   SessionTranscriptWriteLockParams,
 } from "openclaw/plugin-sdk/session-transcript-runtime";
-import { redactTranscriptMessage } from "openclaw/plugin-sdk/session-transcript-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { AttemptSettlementWarning, EmbeddedRunAttemptResult } from "./attempt-terminal.js";
 import type { CodexAsyncDeliverySettlement } from "./event-projector-options.js";
 import type { CodexThread } from "./protocol.js";
-import {
-  projectBoundedCodexThreadHistory,
-  type CodexThreadHistoryImportResult,
-} from "./transcript-history-projection.js";
+import { projectBoundedCodexThreadHistory } from "./transcript-history-projection.js";
 import {
   fingerprintCodexMirrorSourceMessage,
   isMirroredAgentMessage,
@@ -36,7 +32,6 @@ import {
   attachCodexMirrorIdentity,
   attachUpstreamUserText,
   readMirrorIdentity,
-  readUpstreamUserText,
 } from "./upstream-prompt-provenance.js";
 import {
   buildResolvedCodexUserPromptMessage,
@@ -57,14 +52,13 @@ export async function importCodexThreadHistoryToTranscript(params: {
   cwd?: string;
   modelProvider?: string | null;
   config?: SessionTranscriptWriteLockParams["config"];
-}): Promise<CodexThreadHistoryImportResult> {
-  const { transcriptMessages, importedMessages, omittedMessages } =
-    projectBoundedCodexThreadHistory({
-      thread: params.thread,
-      throughTurnId: params.throughTurnId,
-      importedAt: Date.now(),
-      ...(params.modelProvider ? { modelProvider: params.modelProvider } : {}),
-    });
+}): Promise<void> {
+  const { transcriptMessages } = projectBoundedCodexThreadHistory({
+    thread: params.thread,
+    throughTurnId: params.throughTurnId,
+    importedAt: Date.now(),
+    ...(params.modelProvider ? { modelProvider: params.modelProvider } : {}),
+  });
   if (transcriptMessages.length > 0) {
     await mirror({
       assertCurrent: params.assertCurrent,
@@ -78,7 +72,6 @@ export async function importCodexThreadHistoryToTranscript(params: {
       idempotencyScope: `codex-app-server:${params.thread.id}:history`,
     });
   }
-  return { importedMessages, omittedMessages };
 }
 
 async function mirrorBestEffort(params: {
@@ -246,7 +239,7 @@ export async function mirrorPromptAtTurnStartBestEffort(params: {
   try {
     const mirrorPromise = (async () => {
       const userPromptMessage = projectAgentHarnessTranscriptMessageForDisplay({
-        hidden: params.params.trigger === "memory",
+        hidden: params.params.privateCompletion === true || params.params.trigger === "memory",
         inputProvenance: params.params.inputProvenance,
         message: attachUpstreamUserText(
           attachCodexMirrorIdentity(
@@ -258,29 +251,13 @@ export async function mirrorPromptAtTurnStartBestEffort(params: {
       });
       const annotate = params.params.hostCapabilities.annotateCurrentUserTurn;
       if (annotate) {
-        const admittedMessage = params.params.userTurnTranscriptRecorder?.getPersistedMessage?.();
-        if (!admittedMessage) {
-          throw new Error("native prompt annotation requires the persisted user message");
-        }
-        const redactedSource = redactTranscriptMessage(userPromptMessage, params.params.config);
-        if (redactedSource.role !== "user") {
-          throw new Error("native prompt annotation requires a redacted user message");
-        }
-        // Sensitive native text cannot be reintroduced as annotation metadata.
-        // The host accepts an empty upstream text while retaining the provenance stamp.
-        const upstreamUserText =
-          readUpstreamUserText(redactedSource) === params.upstreamUserText
-            ? params.upstreamUserText
-            : "";
-        const storedSource = attachUpstreamUserText(admittedMessage, upstreamUserText);
         // Native turn acceptance supplies the identity. Annotate before taking the mirror lock:
         // the anchored writer owns that same queue and must never be nested under it.
         await annotate({
           mirrorIdentity: `${params.turnId}:prompt`,
-          upstreamUserText,
+          upstreamUserText: params.upstreamUserText,
           mirrorOrigin: "codex-app-server",
-          // The host attests the stored row, including storage-safe native prompt text.
-          mirrorSourceFingerprint: fingerprintCodexMirrorSourceMessage(storedSource),
+          mirrorSourceFingerprint: fingerprintCodexMirrorSourceMessage(userPromptMessage),
         });
       }
       const recorder = params.params.userTurnTranscriptRecorder;
@@ -294,10 +271,8 @@ export async function mirrorPromptAtTurnStartBestEffort(params: {
         return;
       }
       const mirrorResult = await mirror({
-        assertCurrent: createNativeSessionBindingAuthority(
-          [],
-          params.params.hostCapabilities.assertActive,
-        ).assertLegacyCurrent,
+        assertCurrent: createNativeSessionBindingScope(params.params.hostCapabilities.assertActive)
+          .assertLegacyCurrent,
         agentId: params.agentId,
         sessionKey: params.sessionKey,
         sessionId: params.params.sessionId,

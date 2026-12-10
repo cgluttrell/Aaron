@@ -18,11 +18,15 @@ import {
 import { buildMcpToolSchema } from "../../gateway/mcp-http.schema.js";
 import type { CliBackendPlugin } from "../../plugins/cli-backend.types.js";
 import { loadBundledPluginFacade } from "../../test-utils/bundled-plugin-public-surface.js";
-import { testing as cliBackendsTesting } from "../cli-backends.test-support.js";
 import {
+  createClaudeMcpCliBackend,
+  testing as cliBackendsTesting,
+} from "../cli-backends.test-support.js";
+import {
+  createPersistedCompletionHandoff,
   createCliRunnerPrepareFixture,
+  createTestCliSessionBinding,
   createTestMcpLoopbackClientGrant,
-  createTestMcpLoopbackServerConfig,
 } from "../cli-runner.test-helpers.js";
 import { resolveCliSessionReuse } from "../cli-session.js";
 import * as subagentSpawn from "../subagents/spawn/subagent-spawn.js";
@@ -42,24 +46,7 @@ const { buildAnthropicCliBackend } = await loadBundledPluginFacade<{
   buildAnthropicCliBackend: () => CliBackendPlugin;
 }>({ pluginId: "anthropic", artifactBasename: "api.js" });
 
-const claudeBackend: CliBackendPlugin & { pluginId: string } = {
-  id: "claude-cli",
-  pluginId: "anthropic",
-  bundleMcp: true,
-  bundleMcpMode: "claude-config-file",
-  nativeToolMode: "selectable",
-  toolAvailabilityEnforcement: "execution-args",
-  resolveExecutionArgs: ({ baseArgs }) => [...baseArgs],
-  projectNativeToolAuthority: buildAnthropicCliBackend().projectNativeToolAuthority,
-  config: {
-    command: "claude",
-    args: ["--print"],
-    output: "jsonl",
-    jsonlDialect: "claude-stream-json",
-    input: "stdin",
-    sessionMode: "existing",
-  },
-};
+const claudeBackend = createClaudeMcpCliBackend();
 
 /** A completion run whose handoff names a child without persisted lineage. */
 function completionRun(sessionTarget: {
@@ -108,7 +95,6 @@ describe("restricted CLI tool preparation", () => {
         ownerToken: "loopback-owner-token",
         nonOwnerToken: "loopback-non-owner-token",
       }),
-      createMcpLoopbackServerConfig: createTestMcpLoopbackServerConfig,
       mintMcpLoopbackClientGrant: mintGrant,
       bindMcpLoopbackClientGrantAdmission: () => true,
       revokeMcpLoopbackClientGrant: () => true,
@@ -524,12 +510,13 @@ describe("restricted CLI tool preparation", () => {
     expect(mintGrant).not.toHaveBeenCalled();
   });
 
-  it.each<{ managedNativeTools: string[] }>([
+  it.each<{ managedNativeTools: string[]; toolSearch?: boolean }>([
     { managedNativeTools: [] },
     { managedNativeTools: ["Agent", "Workflow"] },
+    { managedNativeTools: ["Agent"], toolSearch: false },
   ])(
     "keeps the Claude tool and system prefix across ordinary and completion turns: %j",
-    async ({ managedNativeTools }) => {
+    async ({ managedNativeTools, toolSearch }) => {
       const nativeBackend = buildAnthropicCliBackend();
       cliBackendsTesting.setDepsForTest({
         resolvePluginSetupCliBackend: () => undefined,
@@ -540,6 +527,7 @@ describe("restricted CLI tool preparation", () => {
             resolveExecutionArgs: nativeBackend.resolveExecutionArgs,
             transformSystemPrompt: nativeBackend.transformSystemPrompt,
             resolveManagedNativeTools: nativeBackend.resolveManagedNativeTools,
+            nativeToolSearch: nativeBackend.nativeToolSearch,
           },
         ],
       });
@@ -598,7 +586,7 @@ describe("restricted CLI tool preparation", () => {
         },
         config: {
           session: { store: sessionTarget.storePath },
-          tools: { allow: ["read"] },
+          tools: { allow: ["read"], ...(toolSearch === undefined ? {} : { toolSearch }) },
           plugins: {
             entries: {
               anthropic: { config: { managedNativeTools: { default: managedNativeTools } } },
@@ -614,22 +602,7 @@ describe("restricted CLI tool preparation", () => {
           ...base,
           ...(kind === "cron" ? { trigger: "cron" as const } : {}),
           ...(completion
-            ? {
-                trustedInternalHandoff: {
-                  kind: "subagent-completion" as const,
-                  sourceSessionKey: childSessionKey,
-                  sourceSessionId: "cache-prefix-child",
-                  targetSessionKey: sessionTarget.sessionKey,
-                  targetSessionId: sessionTarget.sessionId,
-                  provider: "claude-cli",
-                  model: "opus",
-                },
-                inputProvenance: {
-                  kind: "inter_session" as const,
-                  sourceTool: "subagent_announce",
-                  sourceSessionKey: childSessionKey,
-                },
-              }
+            ? createPersistedCompletionHandoff(childSessionKey, "cache-prefix-child", sessionTarget)
             : {}),
         });
         try {
@@ -638,6 +611,7 @@ describe("restricted CLI tool preparation", () => {
           expect(context.systemPrompt).toContain("cache-fixture");
           // Ultra names kept native delegation tools only when the operator selected them.
           expect(context.promptContext?.appendContext).toContain("Ultra active for this turn.");
+          expect(context.promptContext?.appendContext).not.toContain("native `ToolSearch`");
           expect(context.promptContext?.appendContext?.includes("native `Agent`")).toBe(
             managedNativeTools.includes("Agent"),
           );
@@ -653,22 +627,52 @@ describe("restricted CLI tool preparation", () => {
               useResume: completion,
               baseArgs: context.preparedBackend.backend.args ?? [],
             }) ?? [];
+          const mcpConfigPath = executionArgs[executionArgs.indexOf("--mcp-config") + 1];
+          const mcpConfig = JSON.parse(fs.readFileSync(mcpConfigPath ?? "", "utf8"));
+          expect(mcpConfig.mcpServers.openclaw.alwaysLoad).toBe(toolSearch === false);
+          expect(context.preparedBackend.env?.ENABLE_TOOL_SEARCH).toBe(
+            toolSearch === false ? "false" : "true",
+          );
           turns.push({
             availability: context.params.cliToolAvailability,
             systemPrompt: context.systemPrompt,
             toolsAllow: mintGrant.mock.lastCall?.[0]?.context.toolsAllow,
             nativeTools: executionArgs[executionArgs.indexOf("--tools") + 1],
             allowedTools: executionArgs[executionArgs.indexOf("--allowedTools") + 1],
+            settingSources: executionArgs[executionArgs.indexOf("--setting-sources") + 1],
+            settings: JSON.parse(executionArgs[executionArgs.indexOf("--settings") + 1] ?? "null"),
+            isolationFlags: [
+              "--disable-slash-commands",
+              "--no-chrome",
+              "--strict-mcp-config",
+            ].filter((flag) => executionArgs.includes(flag)),
           });
           expect(executionArgs).not.toContain("--plugin-dir");
         } finally {
           await context.preparedBackend.cleanup?.();
         }
       }
-      expect(turns[0]?.availability).toEqual({ native: managedNativeTools, openClaw: ["read"] });
+      const discovery = toolSearch === false ? [] : ["ToolSearch"];
+      expect(turns[0]?.availability).toEqual({
+        native: managedNativeTools,
+        openClaw: ["read"],
+        ...(discovery.length ? { discovery } : {}),
+      });
       expect(turns[0]?.toolsAllow).toEqual(["read"]);
-      expect(turns[0]?.nativeTools).toBe(managedNativeTools.join(","));
+      expect(turns[0]?.nativeTools).toBe([...managedNativeTools, ...discovery].join(","));
       expect(turns[0]?.allowedTools).toBe("mcp__openclaw__read");
+      // Selected tools never restore the customizations managed turns exclude.
+      expect(turns[0]?.settingSources).toBe("");
+      expect(turns[0]?.settings).toMatchObject({
+        disableAllHooks: true,
+        enabledPlugins: {},
+        autoMemoryEnabled: false,
+      });
+      expect(turns[0]?.isolationFlags).toEqual([
+        "--disable-slash-commands",
+        "--no-chrome",
+        "--strict-mcp-config",
+      ]);
       expect(turns).toHaveLength(4);
       for (const turn of turns.slice(1)) {
         expect(turn).toEqual(turns[0]);
@@ -708,22 +712,7 @@ describe("restricted CLI tool preparation", () => {
       const context = await fixture.prepare({
         ...base,
         ...(completion
-          ? {
-              trustedInternalHandoff: {
-                kind: "subagent-completion" as const,
-                sourceSessionKey: childSessionKey,
-                sourceSessionId: "surface-tools-child",
-                targetSessionKey: sessionTarget.sessionKey,
-                targetSessionId: sessionTarget.sessionId,
-                provider: "claude-cli",
-                model: "opus",
-              },
-              inputProvenance: {
-                kind: "inter_session" as const,
-                sourceTool: "subagent_announce",
-                sourceSessionKey: childSessionKey,
-              },
-            }
+          ? createPersistedCompletionHandoff(childSessionKey, "surface-tools-child", sessionTarget)
           : {
               clientCaps: ["ui-commands", "inline-widgets"],
               taskSuggestionDeliveryMode: "gateway" as const,
@@ -731,17 +720,7 @@ describe("restricted CLI tool preparation", () => {
       });
       try {
         turns.push({
-          binding: {
-            sessionId: "native-surface-session",
-            authEpoch: context.authEpoch,
-            authEpochVersion: context.authEpochVersion,
-            extraSystemPromptHash: context.extraSystemPromptHash,
-            messageToolPolicyHash: context.messageToolPolicyHash,
-            promptToolNamesHash: context.promptToolNamesHash,
-            cwdHash: context.cwdHash,
-            mcpConfigHash: context.preparedBackend.mcpConfigHash,
-            mcpResumeHash: context.preparedBackend.mcpResumeHash,
-          },
+          binding: createTestCliSessionBinding(context, "native-surface-session"),
           systemPrompt: context.systemPrompt,
           names: [...(mintGrant.mock.lastCall?.[0]?.context.toolsAllow ?? [])].toSorted(),
         });
@@ -768,6 +747,61 @@ describe("restricted CLI tool preparation", () => {
           binding: turns[index]!.binding,
         }),
       ).toMatchObject({ sessionId: "native-surface-session" });
+    }
+  });
+
+  it.each<{ writeAllowed: boolean; managedNativeTools: string[] }>([
+    { writeAllowed: false, managedNativeTools: [] },
+    { writeAllowed: true, managedNativeTools: [] },
+    // Orchestration tools grant no file access, so the mediated surface still decides.
+    { writeAllowed: false, managedNativeTools: ["Agent", "Workflow"] },
+  ])("keeps bootstrap file access accurate: %j", async ({ writeAllowed, managedNativeTools }) => {
+    const nativeBackend = buildAnthropicCliBackend();
+    const { dir } = fixture.session;
+    const bootstrapPath = path.join(dir, "BOOTSTRAP.md");
+    const content = "Complete the first-run ritual, then delete this file.";
+    setCliRunnerPrepareTestDeps({
+      isWorkspaceBootstrapPending: async () => true,
+      resolveBootstrapContextForRun: async () => ({
+        bootstrapFiles: [{ name: "BOOTSTRAP.md", path: bootstrapPath, content, missing: false }],
+        contextFiles: [{ path: bootstrapPath, content }],
+      }),
+    });
+    cliBackendsTesting.setDepsForTest({
+      resolvePluginSetupCliBackend: () => undefined,
+      resolveRuntimeCliBackends: () => [
+        {
+          ...claudeBackend,
+          config: { ...claudeBackend.config, systemPromptArg: "--system-prompt" },
+          projectNativeToolAuthority: nativeBackend.projectNativeToolAuthority,
+          resolveManagedNativeTools: nativeBackend.resolveManagedNativeTools,
+        },
+      ],
+    });
+    const context = await fixture.prepare({
+      provider: "claude-cli",
+      sessionKey: "agent:main:main",
+      trigger: "user",
+      config: {
+        agents: { defaults: { workspace: dir } },
+        tools: { allow: writeAllowed ? ["read", "write"] : ["read"] },
+        plugins: {
+          entries: {
+            anthropic: { config: { managedNativeTools: { default: managedNativeTools } } },
+          },
+        },
+      },
+    });
+    try {
+      expect(context.params.cliToolAvailability?.native).toEqual(managedNativeTools);
+      expect(context.systemPrompt).toContain(
+        writeAllowed
+          ? "BOOTSTRAP.md below; follow before normal reply."
+          : "this run cannot safely finish full BOOTSTRAP.md",
+      );
+      expect(context.systemPrompt.includes(content)).toBe(writeAllowed);
+    } finally {
+      await context.preparedBackend.cleanup?.();
     }
   });
 
@@ -836,17 +870,7 @@ describe("restricted CLI tool preparation", () => {
       const context = await fixture.prepare({
         ...run,
         senderIsOwner,
-        cliSessionBinding: {
-          sessionId: "native-parent-session",
-          authEpoch: owner.authEpoch,
-          authEpochVersion: owner.authEpochVersion,
-          extraSystemPromptHash: owner.extraSystemPromptHash,
-          messageToolPolicyHash: owner.messageToolPolicyHash,
-          promptToolNamesHash: owner.promptToolNamesHash,
-          cwdHash: owner.cwdHash,
-          mcpConfigHash: owner.preparedBackend.mcpConfigHash,
-          mcpResumeHash: owner.preparedBackend.mcpResumeHash,
-        },
+        cliSessionBinding: createTestCliSessionBinding(owner, "native-parent-session"),
         trustedInternalHandoff,
         inputProvenance: {
           kind: "inter_session",
@@ -885,12 +909,12 @@ describe("restricted CLI tool preparation", () => {
           [
             "write",
             { path: deniedPath, content: "must not execute" },
-            "write is outside the authority this completion turn carries from its requester. Do not retry write.",
+            "write is not available during a child-completion turn because it is outside the authority carried from its requester. Do not retry write.",
           ],
           [
             "gateway",
             { action: "config.get" },
-            "gateway needs the owner's authority, and this turn was not started by the owner. Do not retry gateway.",
+            "gateway is not available during a child-completion turn because it is outside the authority carried from its requester. Do not retry gateway.",
           ],
           [
             "intent",
@@ -963,13 +987,15 @@ describe("restricted CLI tool preparation", () => {
     expect(mintGrant).not.toHaveBeenCalled();
   });
 
-  it("keeps a completion tool-free when the caller disabled tools", async () => {
+  it("lets disableTools override a completion's runtime tool cap", async () => {
     const context = await fixture.prepare({
       ...completionRun(fixture.session.sessionTarget),
       disableTools: true,
+      toolsAllow: ["write"],
     });
     try {
       expect(context.params.cliToolAvailability).toEqual({ native: [], openClaw: [] });
+      expect(context.params.toolsAllow).toBeUndefined();
     } finally {
       await context.preparedBackend.cleanup?.();
     }

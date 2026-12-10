@@ -1,9 +1,7 @@
-import { AsyncLocalStorage } from "node:async_hooks";
-import type { SqliteAuthProfileReadOptions } from "./sqlite-readonly-worker-protocol.js";
-import type {
-  createSqliteReadOnlyWorkerSession,
-  SqliteReadOnlyWorkerLaunch,
-} from "./sqlite-readonly-worker-session.js";
+import { AsyncContext } from "../shared/async-context.js";
+import { runWithAsyncStore } from "../shared/async-store.js";
+import { throwSettledAggregate } from "./error-graph-internal.js";
+import type { SqliteReadOnlyWorkerSession } from "./sqlite-readonly-worker-session-types.js";
 
 export type SqliteReadOnlyWorkerScope = {
   active: boolean;
@@ -11,15 +9,20 @@ export type SqliteReadOnlyWorkerScope = {
   controller: AbortController;
   pending: Set<Promise<unknown>>;
   deadlineOwnedByCaller: boolean;
-  worker?: ReturnType<typeof createSqliteReadOnlyWorkerSession>;
-  readWorker?: {
-    source: SqliteAuthProfileReadOptions["source"];
-    launch: SqliteReadOnlyWorkerLaunch;
-    session: ReturnType<typeof createSqliteReadOnlyWorkerSession>;
-  };
-  readTail: Promise<void>;
+  worker?: SqliteReadOnlyWorkerSession;
+  releaseReadWorker?: () => Promise<void>;
 };
-export const readOnlyWorkerScope = new AsyncLocalStorage<SqliteReadOnlyWorkerScope>();
+export const readOnlyWorkerScope = new AsyncContext<SqliteReadOnlyWorkerScope>(
+  Symbol("sqliteReadOnlyWorkerScope"),
+);
+
+export class SqliteReadOnlyWorkerScopeClosedError extends Error {
+  readonly code = "SQLITE_READONLY_WORKER_SCOPE_CLOSED";
+
+  constructor() {
+    super("SQLite read-only worker scope closed");
+  }
+}
 
 /** Reuse child imports until the lifecycle owner closes; reads reacquire source admission. */
 export function createSqliteReadOnlyWorkerScope(options?: {
@@ -32,7 +35,6 @@ export function createSqliteReadOnlyWorkerScope(options?: {
     controller: new AbortController(),
     pending: new Set(),
     deadlineOwnedByCaller: options?.deadlineOwnedByCaller ?? false,
-    readTail: Promise.resolve(),
   };
   const abort = () => scope.controller.abort(options?.signal.reason);
   options?.signal.addEventListener("abort", abort, { once: true });
@@ -42,24 +44,19 @@ export function createSqliteReadOnlyWorkerScope(options?: {
   let closing: Promise<void> | undefined;
   return {
     run<T>(operation: () => T): T {
-      return readOnlyWorkerScope.run(scope, operation);
+      return runWithAsyncStore(readOnlyWorkerScope, scope, operation);
     },
     close(): Promise<void> {
       closing ??= (async () => {
         options?.signal.removeEventListener("abort", abort);
         scope.active = false;
-        scope.controller.abort(new Error("SQLite read-only worker scope closed"));
+        scope.controller.abort(new SqliteReadOnlyWorkerScopeClosedError());
         await Promise.allSettled(scope.pending);
         const closed = await Promise.allSettled([
           scope.worker?.close(),
-          scope.readWorker?.session.close(),
+          scope.releaseReadWorker?.(),
         ]);
-        const failures = closed.flatMap((result) =>
-          result.status === "rejected" ? [result.reason] : [],
-        );
-        if (failures.length > 0) {
-          throw new AggregateError(failures, "SQLite read-only worker scope cleanup failed");
-        }
+        throwSettledAggregate(closed, "SQLite read-only worker scope cleanup failed");
       })();
       return closing;
     },
@@ -71,12 +68,14 @@ export function captureSqliteReadOnlyWorkerScope(): <T>(operation: () => T) => T
   const scope = readOnlyWorkerScope.getStore();
   return (operation) => {
     if (!scope) {
-      return readOnlyWorkerScope.exit(operation);
+      return readOnlyWorkerScope.getStore() === undefined
+        ? operation()
+        : readOnlyWorkerScope.exit(operation);
     }
     if (!scope.active) {
-      throw new Error("SQLite read-only worker scope closed");
+      throw new SqliteReadOnlyWorkerScopeClosedError();
     }
     scope.controller.signal.throwIfAborted();
-    return readOnlyWorkerScope.run(scope, operation);
+    return runWithAsyncStore(readOnlyWorkerScope, scope, operation);
   };
 }

@@ -1,5 +1,4 @@
 /** Owns approved, connection-bound Codex exec-server processes on paired nodes. */
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
@@ -20,6 +19,7 @@ import {
   resolveManagedCodexAppServerStartOptions,
   resolveManagedCodexNativeCommand,
 } from "./app-server/managed-binary.js";
+import type { CodexStdioChild } from "./app-server/stdio-worker.js";
 import { createStdioTransport } from "./app-server/transport-stdio.js";
 import { closeCodexAppServerTransportAndWait } from "./app-server/transport.js";
 
@@ -67,7 +67,7 @@ function nodeExecServerAbortError(signal: AbortSignal): Error {
 }
 
 function writeNodeExecServerMessage(
-  child: ChildProcessWithoutNullStreams,
+  child: CodexStdioChild,
   message: Buffer,
   signal: AbortSignal,
 ): Promise<void> | void {
@@ -81,7 +81,7 @@ function writeNodeExecServerMessage(
 }
 
 async function relayNodeExecServerOutput(
-  child: ChildProcessWithoutNullStreams,
+  child: CodexStdioChild,
   send: (message: Uint8Array) => Promise<void>,
 ): Promise<void> {
   let fragments: Buffer[] = [];
@@ -133,7 +133,7 @@ async function relayNodeExecServerOutput(
 }
 
 function createNodeExecServerProcessOwner(
-  child: ChildProcessWithoutNullStreams,
+  child: CodexStdioChild,
   closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }>,
   releaseResources: () => Promise<void>,
   activeProcesses: Set<() => Promise<void>>,
@@ -217,14 +217,17 @@ export async function runCodexNodeExecServer(params: {
     const codexHome = path.join(dir, ".codex");
     // Codex canonicalizes CODEX_HOME during startup and rejects missing directories.
     await mkdir(codexHome, { recursive: true, mode: 0o700 });
-    const resolved = await resolveManagedCodexAppServerStartOptions({
-      transport: "stdio",
-      command: "codex",
-      commandSource: "managed",
-      managedCommandOrder: "package-first",
-      args: ["exec-server", "--listen", "stdio"],
-      headers: {},
-    });
+    const resolved = await resolveManagedCodexAppServerStartOptions(
+      {
+        transport: "stdio",
+        command: "codex",
+        commandSource: "managed",
+        managedCommandOrder: "package-first",
+        args: ["exec-server", "--listen", "stdio"],
+        headers: {},
+      },
+      { preferInstalled: false },
+    );
     const native = resolveManagedCodexNativeCommand(resolved.command);
     if (!native || isManagedCodexDesktopCommand(resolved.command)) {
       throw new Error("Codex node exec-server requires the pinned managed package binary.");
@@ -291,6 +294,13 @@ export async function runCodexNodeExecServer(params: {
             stderr,
             next.subarray(-MAX_CODEX_EXEC_SERVER_STDERR_BYTES),
           ]).subarray(-MAX_CODEX_EXEC_SERVER_STDERR_BYTES);
+          // The byte tail may split a multi-byte UTF-8 sequence; walk past its
+          // continuation bytes so the diagnostic decodes without a leading U+FFFD.
+          let start = 0;
+          while (start < stderr.length && (stderr[start]! & 0xc0) === 0x80) {
+            start++;
+          }
+          stderr = stderr.subarray(start);
           if (pendingLine === undefined) {
             return;
           }

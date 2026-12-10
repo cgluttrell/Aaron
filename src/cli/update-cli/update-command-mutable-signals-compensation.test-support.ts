@@ -206,7 +206,7 @@ export function mutableCompensationFixtureSource(): string {
       const membershipUrl = ${url("serviceMembership")};
       mock.module(membershipUrl,{namedExports:{...(await import(membershipUrl)),inspectServiceProcessMembershipSync:()=> 'outside'}});
       const maintenanceUrl = ${url("systemdMaintenance")};
-      mock.module(maintenanceUrl,{namedExports:{...(await import(maintenanceUrl)),prepareSystemdGatewayMaintenance:async()=>false}});
+      mock.module(maintenanceUrl,{namedExports:{...(await import(maintenanceUrl)),prepareSystemdGatewayMaintenance:async()=>({kind:"unchanged"})}});
       const drainUrl = ${url("serviceDrain")};
       mock.module(drainUrl,{namedExports:{...(await import(drainUrl)),withGatewayMaintenanceDrain:async(_params,stop)=>await stop()}});
       return async ({run,currentOptions,ready}) => {
@@ -232,11 +232,14 @@ export function mutableCompensationFixtureSource(): string {
         }));
         if(publishing) {
           const {swapStagedPackageInstall} = await import(${url("packageSwap")});
+          const {createUpdateRunProgress} = await import(${url("commandRun")});
           const guards=createUpdateCommandExecutionGuards(currentOptions,installRoot);
+          const progress=createUpdateRunProgress(run,{},guards.recordStep);
           let transaction;
           let stopped;
           const nativeFs=await import('node:fs/promises');
           const rename=nativeFs.default.rename;
+          const lstat=nativeFs.default.lstat;
           const holdRename=selected=>{
             nativeFs.default.rename=async(from,to)=>{
               await rename(from,to);
@@ -248,7 +251,20 @@ export function mutableCompensationFixtureSource(): string {
               }
             };
           };
-          if(!lateRollback)holdRename(installRoot);
+          if(!lateRollback) {
+            const candidate=await lstat(packageFixture.params.stage.packageRoot,{bigint:true});
+            // Observe the actual atomic publication, not the retired live-root rename.
+            nativeFs.default.lstat=async(...args)=>{
+              const observed=await lstat(...args);
+              if(String(args[0])===installRoot && BigInt(observed.dev)===candidate.dev && BigInt(observed.ino)===candidate.ino) {
+                nativeFs.default.lstat=lstat;
+                const interrupted=new Promise(resolve=>process.once('message',resolve));
+                ready();
+                await interrupted;
+              }
+              return observed;
+            };
+          }
           let swapped;
           try {
             swapped=await swapStagedPackageInstall({
@@ -256,12 +272,13 @@ export function mutableCompensationFixtureSource(): string {
               assertCurrent:()=>run.executorFence.assertCurrent(),
               beforeActivate:async()=>{
                 await guards.recordPhase('activating');
+                progress.deferLedgerWrites();
                 stopped=await maybeStopManagedServiceBeforeMutableUpdate({root:installRoot,updateInstallKind:'package',shouldRestart:true,jsonMode:true,expectedService:before,updateRun:run,recordPhase:guards.recordPhase,assertCurrent:guards.assertCurrent,timeoutMs:1000});
                 assert.equal(stopped.stopped,true,JSON.stringify(stopped));
               },
               onTransaction:retained=>{transaction=retained;},
             });
-          } finally {nativeFs.default.rename=rename;}
+          } finally {nativeFs.default.rename=rename;nativeFs.default.lstat=lstat;}
           assert.equal(swapped.status,'committed',JSON.stringify(swapped));
           assert.equal(stopped.stopped,true);
           const verificationFailure={name:'candidate verification',command:'openclaw update',cwd:installRoot,durationMs:0,exitCode:1,stderrTail:'Synthetic candidate verification failed.'};
@@ -291,8 +308,10 @@ export function mutableCompensationFixtureSource(): string {
         let receiptWorker;
         const post = Worker.prototype.postMessage;
         Worker.prototype.postMessage = function(request,...args) {
+          // postMessage transfers and detaches the serialized input.
+          const commandType = request.type==='execute' ? deserialize(request.input).type : undefined;
           const result = Reflect.apply(post,this,[request,...args]);
-          if(request.type==='execute' && deserialize(request.input).type==='updateRuns.recordPhase') {
+          if(commandType==='updateRuns.recordPhase') {
             Worker.prototype.postMessage=post;
             receiptWorker=this;
             assert.equal(fs.existsSync(root+'/compensation-signal-snapshot'),true);

@@ -1,4 +1,5 @@
 // Codex tests cover native hook relay plugin behavior.
+import { setImmediate as flushDiagnosticEvents } from "node:timers/promises";
 import type { NativeHookRelayRegistrationHandle } from "openclaw/plugin-sdk/agent-harness-runtime";
 import {
   onInternalDiagnosticEvent,
@@ -11,9 +12,7 @@ import {
   assertCodexNativeHookRelayAllowed,
   buildCodexNativeHookRelayConfig,
   buildCodexNativeHookRelayDisabledConfig,
-  createCodexNativeHookRelay,
   emitCodexNativePreToolUseFailureDiagnostic,
-  isCodexNativeHookRelayDisabledByEnv,
 } from "./native-hook-relay.js";
 import type { NativeModelSource } from "./native-subagent-monitor-types.js";
 import { codexNativeSubagentMonitorRuntime } from "./native-subagent-monitor.js";
@@ -22,6 +21,7 @@ import {
   createClient,
   createRuntime,
   directSpawnItem,
+  itemNotification,
   notifyChildStarted,
   successfulSendInputOutput,
   turnStartedNotification,
@@ -30,14 +30,9 @@ import {
   createNativeModelSourceFixture as modelSource,
   requireNativeModelSourceCapture as requireCapture,
 } from "./native-subagent-monitor.test-support.js";
+import { isJsonObject } from "./protocol.js";
 
 afterEach(() => resetDiagnosticEventsForTest());
-
-function flushDiagnosticEvents(): Promise<void> {
-  return new Promise((resolve) => {
-    setImmediate(resolve);
-  });
-}
 
 function expectedCommandHook(event: string, timeout = 10, commandTimeout = 9_000) {
   return [
@@ -78,9 +73,7 @@ describe("Codex native hook relay managed policy", () => {
     "qualifies the actual warm/cold provider before native input (%s, projected=%s, accepted=%s, System=%s)",
     async (status, projected, accepted, system) => {
       const client = createClient();
-      const monitor = new CodexNativeSubagentMonitor(client.client, createRuntime(), {
-        recoveryPollDelaysMs: [],
-      });
+      const monitor = new CodexNativeSubagentMonitor(client.client, createRuntime());
       const oldConfiguration = {
         assertCurrent: () => {},
         hasProvider: (provider: string) => provider === "provider-q",
@@ -97,14 +90,9 @@ describe("Codex native hook relay managed policy", () => {
       });
       original.bindTurn("parent-a");
       await notifyChildStarted(client);
-      await client.notify({
-        method: "item/completed",
-        params: {
-          threadId: "parent-thread",
-          turnId: "parent-a",
-          item: directSpawnItem("v2", "parent-thread", "child-thread"),
-        },
-      });
+      await client.notify(
+        itemNotification(directSpawnItem("v2", "parent-thread", "child-thread"), "parent-a"),
+      );
       await client.notify(turnStartedNotification("child-a"));
       await client.notify(
         childTurnCompletedNotification({
@@ -150,13 +138,11 @@ describe("Codex native hook relay managed policy", () => {
     },
   );
 
-  it.each(["native load", "routing replacement", "unadmitted active"] as const)(
+  it.each(["routing replacement", "native load", "unadmitted active"] as const)(
     "refuses an unqualified receiver read after %s",
     async (change) => {
       const client = createClient();
-      const monitor = new CodexNativeSubagentMonitor(client.client, createRuntime(), {
-        recoveryPollDelaysMs: [],
-      });
+      const monitor = new CodexNativeSubagentMonitor(client.client, createRuntime());
       const qualification = { assertCurrent: () => {}, hasProvider: () => true };
       let targetQualification: typeof qualification | undefined;
       const source = modelSource(["model-b"]);
@@ -186,6 +172,7 @@ describe("Codex native hook relay managed policy", () => {
         return returned.promise;
       });
       const nativeWrite = vi.fn();
+      let loadNotification: Promise<void> | undefined;
       const pending = monitor
         .prepareModelInput({
           threadId: "parent-thread",
@@ -203,10 +190,13 @@ describe("Codex native hook relay managed policy", () => {
             throw new Error("Input admission finished before target read");
           }),
         ]);
-        if (change === "native load") {
-          await notifyChildStarted(client, "parent-thread", threadId);
-        } else if (change === "routing replacement") {
+        if (change === "routing replacement") {
           targetQualification = { assertCurrent: () => {}, hasProvider: () => false };
+        } else if (change === "native load") {
+          loadNotification = client.notify({
+            method: "thread/status/changed",
+            params: { threadId, status: { type: "idle" } },
+          });
         }
         const stale = threadRead({
           childThreadId: threadId,
@@ -221,6 +211,7 @@ describe("Codex native hook relay managed policy", () => {
         );
         expect(nativeWrite).not.toHaveBeenCalled();
       } finally {
+        await loadNotification;
         await monitor.dispose();
         await parent.unregister();
       }
@@ -313,9 +304,7 @@ describe("Codex native hook relay managed policy", () => {
     expect(source.release).toHaveBeenCalledOnce();
     expect(() => captured.assertCurrent()).toThrow("released");
 
-    const monitor = new CodexNativeSubagentMonitor(client.client, createRuntime(), {
-      recoveryPollDelaysMs: [],
-    });
+    const monitor = new CodexNativeSubagentMonitor(client.client, createRuntime());
     const unknown = await monitor.registerParent({ parentThreadId: "unknown" });
     unknown.bindTurn("unknown-turn");
     expect(
@@ -415,13 +404,7 @@ describe("Codex native hook relay managed policy", () => {
         nativeModel: { provider: "test-provider", model: "wire-b" },
         authorizedModel: { provider: "test-provider", model: "catalog-b" },
       };
-      const monitor = new codexNativeSubagentMonitorRuntime.Monitor(
-        client.client,
-        createRuntime(),
-        {
-          recoveryPollDelaysMs: [],
-        },
-      );
+      const monitor = new codexNativeSubagentMonitorRuntime.Monitor(client.client, createRuntime());
       const first = await monitor.registerParent({
         parentThreadId: "parent-thread",
         modelSource: a,
@@ -429,14 +412,9 @@ describe("Codex native hook relay managed policy", () => {
       });
       first.bindTurn("parent-a", mappingA);
       await notifyChildStarted(client);
-      await client.notify({
-        method: "item/completed",
-        params: {
-          threadId: "parent-thread",
-          turnId: "parent-a",
-          item: directSpawnItem("v1", "parent-thread", "child-thread"),
-        },
-      });
+      await client.notify(
+        itemNotification(directSpawnItem("v1", "parent-thread", "child-thread"), "parent-a"),
+      );
       await client.notify(turnStartedNotification("child-a"));
       const original = await monitor.captureModelSource({
         threadId: "child-thread",
@@ -715,6 +693,50 @@ describe("Codex native hook relay config", () => {
     ]);
   });
 
+  it("selects workspace operations without delaying independent native tools", () => {
+    const config = buildCodexNativeHookRelayConfig({
+      relay: createRelay({
+        matchers: {
+          pre_tool_use: [
+            "exec",
+            "process",
+            "read",
+            "write",
+            "edit",
+            "ls",
+            "grep",
+            "find",
+            "apply_patch",
+          ],
+        },
+      }),
+      events: ["pre_tool_use"],
+      hookTimeoutSec: 120,
+    });
+    const entries = config["hooks.PreToolUse"];
+    const hook = Array.isArray(entries) ? entries[0] : undefined;
+    if (!isJsonObject(hook) || typeof hook.matcher !== "string" || !Array.isArray(hook.hooks)) {
+      throw new Error("Expected a native pre-tool hook matcher and commands");
+    }
+    const { matcher, hooks } = hook;
+    const matches = new RegExp(`^(?:${matcher})$`, "u");
+    for (const name of [
+      "Bash",
+      "exec_command",
+      "write_stdin",
+      "read_file",
+      "list_dir",
+      "grep_files",
+      "apply_patch",
+    ]) {
+      expect(matches.test(name), name).toBe(true);
+    }
+    for (const name of ["web_search", "web_fetch", "request_user_input"]) {
+      expect(matches.test(name), name).toBe(false);
+    }
+    expect(hooks[0]).toMatchObject({ timeout: 120 });
+  });
+
   it("rejects an empty canonical matcher scope instead of widening to match-all", () => {
     expect(() =>
       buildCodexNativeHookRelayConfig({
@@ -812,40 +834,3 @@ function createRelay(options?: {
     unregister: () => undefined,
   };
 }
-
-describe("isCodexNativeHookRelayDisabledByEnv (fork kill-switch)", () => {
-  it("leaves the relay enabled when the operator has not opted out", () => {
-    expect(isCodexNativeHookRelayDisabledByEnv({})).toBe(false);
-    expect(isCodexNativeHookRelayDisabledByEnv({ OPENCLAW_CODEX_NATIVE_HOOK_RELAY: "" })).toBe(
-      false,
-    );
-  });
-
-  it("disables the relay for each supported falsey spelling", () => {
-    for (const value of ["0", "false", "no", "off", "OFF", " False "]) {
-      expect(isCodexNativeHookRelayDisabledByEnv({ OPENCLAW_CODEX_NATIVE_HOOK_RELAY: value })).toBe(
-        true,
-      );
-    }
-  });
-
-  it("keeps the relay enabled for truthy and unparseable values", () => {
-    for (const value of ["1", "true", "yes", "on", "maybe"]) {
-      expect(isCodexNativeHookRelayDisabledByEnv({ OPENCLAW_CODEX_NATIVE_HOOK_RELAY: value })).toBe(
-        false,
-      );
-    }
-  });
-
-  it("createCodexNativeHookRelay registers nothing when the env kill-switch is set", () => {
-    vi.stubEnv("OPENCLAW_CODEX_NATIVE_HOOK_RELAY", "0");
-    try {
-      const relay = createCodexNativeHookRelay({
-        options: undefined,
-      } as unknown as Parameters<typeof createCodexNativeHookRelay>[0]);
-      expect(relay).toBeUndefined();
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
-});

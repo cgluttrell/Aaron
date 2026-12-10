@@ -1,5 +1,10 @@
 import { setImmediate } from "node:timers/promises";
 import { expect, it } from "vitest";
+import {
+  ensureCodexAppServerClientRuntime,
+  releaseCodexAppServerLiveThread,
+  retainCodexAppServerLiveThread,
+} from "./client-runtime.js";
 import { bindingStoreKey, createCodexAppServerBindingStore } from "./session-binding.js";
 import { createCodexTestBindingStateStore } from "./session-binding.test-helpers.js";
 import {
@@ -13,7 +18,7 @@ import { createCodexThreadLifecycleTimingTracker } from "./thread-lifecycle-timi
 import { releaseCodexBoundLiveThread } from "./thread-lifecycle-warm.js";
 import { withCodexAppServerThreadMutation } from "./thread-ownership-queue.js";
 
-function createHandoffFixture(
+async function createHandoffFixture(
   label: string,
   readThread?: { id?: string; status: "notLoaded" | "idle" },
 ) {
@@ -47,13 +52,17 @@ function createHandoffFixture(
   const rawBindings = createCodexTestBindingStateStore();
   const bindings = createCodexAppServerBindingStore(rawBindings);
   const identity = { kind: "session" as const, agentId: "main", sessionId: label };
+  ensureCodexAppServerClientRuntime(old.client, { agentDir: "" });
+  expect(await retainCodexAppServerLiveThread(old.client, threadId, async () => undefined)).toBe(
+    true,
+  );
   const handoff = (signal?: AbortSignal) =>
     releaseCodexBoundLiveThread({
       client: successor.client,
       clientId: successor.client.getInstanceId(),
       ownerClientId: old.client.getInstanceId(),
       threadId,
-      lifecycleTiming: createCodexThreadLifecycleTimingTracker(),
+      lifecycleTiming: createCodexThreadLifecycleTimingTracker(false),
       signal,
     });
   return {
@@ -81,120 +90,83 @@ function createHandoffFixture(
   };
 }
 
-it.each(["thread/archived", "thread/deleted", "thread/closed"] as const)(
-  "releases a retired owner handoff after %s without waiting for process exit",
-  async (method) => {
-    const fixture = createHandoffFixture(method);
-    retireSharedCodexAppServerClientIfCurrent(fixture.old.client);
-    const handoff = fixture.handoff();
-    let outcome: unknown = "pending";
-    void handoff.then(
-      (value) => {
-        outcome = value;
+it("cancels a closed owner handoff and admits a successor without releasing the physical writer fence", async () => {
+  const fixture = await createHandoffFixture("closed");
+  fixture.old.client.close();
+  const controller = new AbortController();
+  const reason = new Error("startup deadline");
+  let firstOutcome: unknown = "pending";
+  let successorEntered = false;
+  const first = withCodexAppServerThreadMutation(fixture.threadId, () =>
+    fixture.bindings.withLease(
+      fixture.identity,
+      async () => {
+        await fixture.handoff(controller.signal);
+        controller.signal.throwIfAborted();
+        await fixture.successor.client.request("thread/resume", { threadId: "obsolete-writer" });
       },
-      (error: unknown) => {
-        outcome = error;
-      },
-    );
-    try {
-      await setImmediate();
-      expect(outcome).toBe("pending");
-      fixture.old.send({ method, params: { threadId: fixture.threadId } });
-      await handoff;
-      expect(outcome).not.toBe("pending");
-      expect(fixture.old.process.exitCode).toBeNull();
-    } finally {
-      fixture.old.emitExit();
-      await Promise.allSettled([handoff]);
-      fixture.cleanup();
-    }
-  },
-);
+      { assertCurrent: () => controller.signal.throwIfAborted() },
+    ),
+  );
+  void first.then(
+    () => {
+      firstOutcome = "resolved";
+    },
+    (error: unknown) => {
+      firstOutcome = error;
+    },
+  );
+  const next = withCodexAppServerThreadMutation(fixture.threadId, () =>
+    fixture.bindings.withLease(fixture.identity, async () => {
+      successorEntered = true;
+      await fixture.handoff();
+      await fixture.successor.client.request("thread/resume", { threadId: fixture.threadId });
+      expect(fixture.old.process.exitCode).toBe(0);
+    }),
+  );
+  // Observe rejection immediately, even if an assertion fails before cleanup joins it.
+  void next.catch(() => {});
+  try {
+    await setImmediate();
+    const firstLeaseToken = fixture.bindingLease()?.token;
+    expect(firstLeaseToken).toBeDefined();
+    expect(firstOutcome).toBe("pending");
+    expect(successorEntered).toBe(false);
+    controller.abort(reason);
+    await setImmediate();
 
-it.each(["closed", "force-retired"] as const)(
-  "cancels a %s owner handoff and admits a successor without releasing the physical writer fence",
-  async (state) => {
-    const fixture = createHandoffFixture(state);
-    if (state === "closed") {
-      fixture.old.client.close();
-    } else {
-      retireSharedCodexAppServerClientIfCurrent(fixture.old.client, { failActiveLeases: true });
-    }
-    const controller = new AbortController();
-    const reason = new Error("startup deadline");
-    let firstOutcome: unknown = "pending";
-    let successorEntered = false;
-    const first = withCodexAppServerThreadMutation(fixture.threadId, () =>
-      fixture.bindings.withLease(
-        fixture.identity,
-        async () => {
-          await fixture.handoff(controller.signal);
-          controller.signal.throwIfAborted();
-          await fixture.successor.client.request("thread/resume", { threadId: "obsolete-writer" });
-        },
-        { assertCurrent: () => controller.signal.throwIfAborted() },
-      ),
-    );
-    void first.then(
-      () => {
-        firstOutcome = "resolved";
-      },
-      (error: unknown) => {
-        firstOutcome = error;
-      },
-    );
-    const next = withCodexAppServerThreadMutation(fixture.threadId, () =>
-      fixture.bindings.withLease(fixture.identity, async () => {
-        successorEntered = true;
-        await fixture.handoff();
-        await fixture.successor.client.request("thread/resume", { threadId: fixture.threadId });
-        expect(fixture.old.process.exitCode).toBe(0);
+    expect(firstOutcome).toBe(reason);
+    expect(successorEntered).toBe(true);
+    // The admitted successor owns a different binding lease and waits independently.
+    expect(fixture.bindingLease()?.token).toBeDefined();
+    expect(fixture.bindingLease()?.token).not.toBe(firstLeaseToken);
+    expect(fixture.entry.activeLeases).toBe(1);
+    expect(fixture.shared.liveClients.has(fixture.old.client)).toBe(true);
+    expect(fixture.shared.entriesByClient.get(fixture.old.client)).toBe(fixture.entry);
+    expect(fixture.old.process.exitCode).toBeNull();
+    expect(fixture.successor.writes).toEqual([]);
+
+    fixture.old.emitExit();
+    await expect(first).rejects.toBe(reason);
+    await next;
+    expect(fixture.successor.writes.map((line) => JSON.parse(line))).toEqual([
+      expect.objectContaining({
+        method: "thread/resume",
+        params: { threadId: fixture.threadId },
       }),
-    );
-    // Observe rejection immediately, even if an assertion fails before cleanup joins it.
-    void next.catch(() => {});
-    try {
-      await setImmediate();
-      const firstLeaseToken = fixture.bindingLease()?.token;
-      expect(firstLeaseToken).toBeDefined();
-      expect(firstOutcome).toBe("pending");
-      expect(successorEntered).toBe(false);
-      controller.abort(reason);
-      await setImmediate();
-
-      expect(firstOutcome).toBe(reason);
-      expect(successorEntered).toBe(true);
-      // The admitted successor owns a different binding lease and waits independently.
-      expect(fixture.bindingLease()?.token).toBeDefined();
-      expect(fixture.bindingLease()?.token).not.toBe(firstLeaseToken);
-      expect(fixture.entry.activeLeases).toBe(1);
-      expect(fixture.shared.liveClients.has(fixture.old.client)).toBe(true);
-      expect(fixture.shared.entriesByClient.get(fixture.old.client)).toBe(fixture.entry);
-      expect(fixture.old.process.exitCode).toBeNull();
-      expect(fixture.successor.writes).toEqual([]);
-
-      fixture.old.emitExit();
-      await expect(first).rejects.toBe(reason);
-      await next;
-      expect(fixture.successor.writes.map((line) => JSON.parse(line))).toEqual([
-        expect.objectContaining({
-          method: "thread/resume",
-          params: { threadId: fixture.threadId },
-        }),
-      ]);
-      expect(fixture.bindingLease()).toBeUndefined();
-    } finally {
-      // Genuine exit also drains the unfixed baseline; never clear an active queue tail.
-      fixture.old.emitExit();
-      await Promise.allSettled([first, next]);
-      fixture.cleanup();
-    }
-  },
-);
+    ]);
+    expect(fixture.bindingLease()).toBeUndefined();
+  } finally {
+    // Genuine exit also drains the unfixed baseline; never clear an active queue tail.
+    fixture.old.emitExit();
+    await Promise.allSettled([first, next]);
+    fixture.cleanup();
+  }
+});
 
 it("rejects a pre-aborted closed-owner handoff without retaining a client lease", async () => {
-  const fixture = createHandoffFixture("pre-aborted-closed");
-  retireSharedCodexAppServerClientIfCurrent(fixture.old.client, { failActiveLeases: true });
+  const fixture = await createHandoffFixture("pre-aborted-closed");
+  fixture.old.client.close();
   const controller = new AbortController();
   const reason = new Error("already cancelled");
   controller.abort(reason);
@@ -224,7 +196,7 @@ it("rejects a pre-aborted closed-owner handoff without retaining a client lease"
 it.each(["before", "during"] as const)(
   "releases a usable retired-owner retain when cancellation arrives %s acquisition",
   async (when) => {
-    const fixture = createHandoffFixture(`usable-retired-${when}`);
+    const fixture = await createHandoffFixture(`usable-retired-${when}`);
     retireSharedCodexAppServerClientIfCurrent(fixture.old.client);
     const controller = new AbortController();
     const reason = new Error("cancelled handoff");
@@ -251,23 +223,82 @@ it.each(["before", "during"] as const)(
   },
 );
 
-it("admits a retired-owner handoff when the old client reports the exact thread unloaded", async () => {
-  const fixture = createHandoffFixture("unloaded-old-thread", { status: "notLoaded" });
+it("admits a retired-owner handoff after exact thread closure while a sibling keeps its client alive", async () => {
+  const fixture = await createHandoffFixture("closed-thread-live-sibling");
   retireSharedCodexAppServerClientIfCurrent(fixture.old.client);
+  let resumed = false;
+  const handoff = fixture.handoff().then(async () => {
+    await fixture.successor.client.request("thread/resume", { threadId: fixture.threadId });
+    resumed = true;
+  });
   try {
-    await fixture.handoff();
+    await setImmediate();
+    expect(resumed).toBe(false);
+    fixture.successor.send({ method: "thread/closed", params: { threadId: fixture.threadId } });
+    fixture.old.send({ method: "thread/closed", params: { threadId: "unrelated-thread" } });
+    await setImmediate();
+    expect(resumed).toBe(false);
+    fixture.old.send({ method: "thread/closed", params: { threadId: fixture.threadId } });
+    await setImmediate();
+    expect(resumed).toBe(true);
     expect(fixture.old.client.getPendingRequestMethods()).toEqual([]);
     expect(fixture.entry.activeLeases).toBe(1);
     expect(fixture.old.client.getCloseError()).toBeUndefined();
     expect(fixture.old.process.exitCode).toBeNull();
+    expect(fixture.successor.writes.map((line) => JSON.parse(line))).toEqual([
+      expect.objectContaining({ method: "thread/resume", params: { threadId: fixture.threadId } }),
+    ]);
+  } finally {
+    fixture.old.emitExit();
+    await handoff;
+    fixture.cleanup();
+  }
+});
+
+it("admits a retired-owner handoff when exact thread closure preceded listener registration", async () => {
+  const fixture = await createHandoffFixture("already-closed-thread-live-sibling");
+  retireSharedCodexAppServerClientIfCurrent(fixture.old.client);
+  fixture.old.send({ method: "thread/closed", params: { threadId: fixture.threadId } });
+  try {
+    await fixture.handoff();
+    await fixture.successor.client.request("thread/resume", { threadId: fixture.threadId });
+    expect(fixture.entry.activeLeases).toBe(1);
+    expect(fixture.old.client.getCloseError()).toBeUndefined();
+    expect(fixture.old.process.exitCode).toBeNull();
+    expect(fixture.successor.writes.map((line) => JSON.parse(line))).toEqual([
+      expect.objectContaining({ method: "thread/resume", params: { threadId: fixture.threadId } }),
+    ]);
   } finally {
     fixture.old.emitExit();
     fixture.cleanup();
   }
 });
 
+it("keeps waiting after ownership disappears without an exact thread closure", async () => {
+  const fixture = await createHandoffFixture("released-thread-live-sibling");
+  expect(await releaseCodexAppServerLiveThread(fixture.old.client, fixture.threadId)).toBe(true);
+  retireSharedCodexAppServerClientIfCurrent(fixture.old.client);
+  let resumed = false;
+  const handoff = fixture.handoff().then(async () => {
+    await fixture.successor.client.request("thread/resume", { threadId: fixture.threadId });
+    resumed = true;
+  });
+  try {
+    await setImmediate();
+    expect(resumed).toBe(false);
+    expect(fixture.old.process.exitCode).toBeNull();
+    fixture.old.emitExit();
+    await handoff;
+    expect(resumed).toBe(true);
+  } finally {
+    fixture.old.emitExit();
+    await Promise.allSettled([handoff]);
+    fixture.cleanup();
+  }
+});
+
 it("rejects an unloaded status belonging to a different old thread", async () => {
-  const fixture = createHandoffFixture("wrong-thread-status", {
+  const fixture = await createHandoffFixture("wrong-thread-status", {
     id: "unrelated-thread",
     status: "notLoaded",
   });
@@ -288,7 +319,7 @@ it("rejects an unloaded status belonging to a different old thread", async () =>
 });
 
 it("keeps waiting when the old thread is still loaded", async () => {
-  const fixture = createHandoffFixture("loaded-old-thread", { status: "idle" });
+  const fixture = await createHandoffFixture("loaded-old-thread", { status: "idle" });
   retireSharedCodexAppServerClientIfCurrent(fixture.old.client);
   let resumed = false;
   const handoff = fixture.handoff().then(() => {
@@ -309,7 +340,7 @@ it("keeps waiting when the old thread is still loaded", async () => {
 });
 
 it("cancels a passive old-thread read without stopping sibling work", async () => {
-  const fixture = createHandoffFixture("cancelled-status-read");
+  const fixture = await createHandoffFixture("cancelled-status-read");
   retireSharedCodexAppServerClientIfCurrent(fixture.old.client);
   const controller = new AbortController();
   const reason = new Error("cancelled during old-thread status read");
@@ -332,7 +363,7 @@ it("cancels a passive old-thread read without stopping sibling work", async () =
 });
 
 it("keeps waiting for the retired process exit when its passive status read fails", async () => {
-  const fixture = createHandoffFixture("closed-during-status-read");
+  const fixture = await createHandoffFixture("closed-during-status-read");
   retireSharedCodexAppServerClientIfCurrent(fixture.old.client);
   let outcome: unknown = "pending";
   const handoff = fixture.handoff().then(

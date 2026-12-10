@@ -12,8 +12,10 @@ import type { SessionTranscriptRuntimeTarget } from "./session-accessor.types.js
 import type { SessionEntryCohortRequest } from "./session-entry-read.types.js";
 import type {
   PreparedSessionTranscriptHydration,
+  SessionTranscriptContextSelection,
   SessionTranscriptReadSnapshot,
 } from "./session-history-read.types.js";
+import type { SessionTranscriptAnchorEntry } from "./session-transcript-anchor-read.types.js";
 import type { TranscriptEntryAnchor } from "./transcript-entry-anchor.js";
 
 export type { PreparedSessionTranscriptHydration } from "./session-history-read.types.js";
@@ -22,6 +24,7 @@ export type SessionTranscriptMaintenanceRead =
   | { operation: "previous"; beforeSeq: number }
   | { operation: "identity"; eventId: string }
   | { operation: "version" }
+  | { operation: "custom-branch"; leafEntryId: string | null; customType: string }
   | {
       operation: "nested-activity";
       scopeId: string;
@@ -52,7 +55,21 @@ export type SessionTranscriptHydrationWorkerResult =
       version: SessionTranscriptReadSnapshot["version"];
       eventCount: number;
     }
-  | Extract<PreparedSessionTranscriptHydration, { kind: "bounded" }>;
+  | Extract<PreparedSessionTranscriptHydration, { kind: "bounded" }>
+  | SessionTranscriptStreamedBoundedResult;
+
+export type SessionTranscriptStreamedBoundedResult = Omit<
+  Extract<PreparedSessionTranscriptHydration, { kind: "bounded" }>,
+  "kind" | "snapshot"
+> & {
+  kind: "streamed-bounded";
+  snapshot: Omit<
+    Extract<PreparedSessionTranscriptHydration, { kind: "bounded" }>["snapshot"],
+    "events"
+  >;
+  sequences: number[];
+  eventCount: number;
+};
 
 export type SessionTranscriptHydrationChunk = {
   kind: "transcript-hydration-chunk";
@@ -81,8 +98,10 @@ export type SessionTranscriptHydrationWorkerInput = {
   expectedIdentity?: DatabaseFileIdentity;
   afterSeq?: number;
   includeEventJson?: boolean;
-  limits?: { maxBytes: number; maxEvents: number };
+  compaction?: true;
+  limits?: SessionTranscriptContextSelection;
   transcript?: SessionEntryCohortRequest["transcript"];
+  preparedEntry?: SessionTranscriptAnchorEntry;
   admission?: UserTurnTranscriptAdmissionReceipt;
 };
 

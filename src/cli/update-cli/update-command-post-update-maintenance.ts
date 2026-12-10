@@ -6,6 +6,7 @@ import {
 import { GatewayServiceAuthorityError } from "../../daemon/service-update-authority.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { adoptCandidateManagedServiceStop } from "../../infra/update-candidate-predecessor-stop.js";
+import { unsafeUpdateRecovery } from "../../infra/update-recovery.js";
 import { recordUpdateRunStep } from "../../infra/update-run-ledger.js";
 import type { UpdateRunResult } from "../../infra/update-runner-types.js";
 import { hasCommandProcessCleanupError } from "../../process/exec-result.js";
@@ -14,9 +15,7 @@ import type { FinishUpdateParams } from "./update-command-finish-types.js";
 import { retireStandaloneGitWrapper } from "./update-command-git.js";
 import { UpdateCommandRecoveryPendingError } from "./update-command-recovery-error.js";
 import {
-  markControlPlaneUpdateRestartSentinelFailureBestEffort,
   prepareUpdateServiceResult,
-  UpdateCommandFailure,
   UpdateCommandPendingRecoveryFailure,
 } from "./update-command-result.js";
 import type { PreManagedServiceStop } from "./update-command-service-context-types.js";
@@ -26,7 +25,7 @@ import {
   maybeStopManagedServiceBeforeMutableUpdate,
   tryInstallShellCompletion,
 } from "./update-command-service.js";
-import { createPostUpdateFailureResult } from "./update-command-terminal-publication.js";
+import { createPostUpdateExceptionResult } from "./update-command-terminal-publication.js";
 
 export async function preparePostUpdateService(
   params: FinishUpdateParams,
@@ -45,7 +44,7 @@ export async function preparePostUpdateService(
             mode: params.result.mode,
             status: params.result.status,
             runId: run.runId,
-            ledger: { env: run.env },
+            ledger: run,
             root: params.result.root ?? params.root,
             timeoutMs: params.updateStepTimeoutMs,
             assertCurrent,
@@ -92,7 +91,7 @@ export async function preparePostUpdateService(
         cause,
       });
     }
-    const failure = createPostUpdateFailureResult(params, cause);
+    const failure = createPostUpdateExceptionResult(params, cause);
     params.result = failure.result;
     params.failure = { cause, detail: failure.message };
   }
@@ -102,7 +101,7 @@ export async function preparePostUpdateService(
     recordUpdateRunStep(
       params.opts.run.runId,
       { step: "restart", status: "skipped", endedAtMs: Date.now(), detail: "skipped by operator" },
-      { env: params.opts.run.env },
+      params.opts.run,
     );
   }
   return shouldRestart;
@@ -155,46 +154,55 @@ export async function completePostUpdateMaintenance(
   params: FinishUpdateParams,
   result: UpdateRunResult,
   assertCurrent: () => void,
-  context: {
-    root: string;
-    activationVerified: boolean;
-    sentinel: Omit<
-      Parameters<typeof markControlPlaneUpdateRestartSentinelFailureBestEffort>[0],
-      "reason"
-    >;
-  },
-): Promise<{ result: UpdateRunResult; detail: string } | undefined> {
+  context: { root: string },
+): Promise<void> {
   await tryInstallShellCompletion({
     root: context.root,
     jsonMode: Boolean(params.opts.json),
     skipPrompt: Boolean(params.opts.yes),
   });
   if (!params.installKindChanged || result.mode === "git") {
-    return undefined;
+    return;
   }
   const retirement = await retireStandaloneGitWrapper({
     previousRoot: params.previousInstallRoot ?? params.root,
     assertCurrent,
   });
   if (!retirement.error) {
-    return undefined;
+    return;
   }
-  defaultRuntime.error(retirement.error);
-  if (context.activationVerified) {
-    throw new UpdateCommandFailure(
-      { ...result, status: "error", reason: "wrapper-retirement-failed" },
-      1,
-      retirement.error,
-    );
-  }
-  await markControlPlaneUpdateRestartSentinelFailureBestEffort({
-    ...context.sentinel,
-    reason: "wrapper-retirement-failed",
+  result.steps.push({
+    name: "git-wrapper-retirement",
+    command: "openclaw update",
+    cwd: context.root,
+    durationMs: 0,
+    exitCode: 0,
+    advisory: {
+      kind: "recoverable-maintenance",
+      message: `Could not finish removing the previous Git checkout's openclaw wrapper: ${retirement.error.replace(/\.$/u, "")}. The package install is kept. If \`openclaw\` still starts the old checkout, remove its wrapper from PATH.`,
+    },
   });
-  return {
-    result: { ...result, status: "error", reason: "wrapper-retirement-failed" },
-    detail: retirement.error,
-  };
+}
+
+export function recordPostUpdateWindowsAutoStartFailure(
+  params: Pick<FinishUpdateParams, "root">,
+  finalResult: UpdateRunResult,
+  result: Pick<UpdateRunResult, "status" | "reason">,
+  cause: unknown,
+): void {
+  defaultRuntime.error(`Failed to restore Windows Scheduled Task autostart: ${String(cause)}`);
+  finalResult.status = "error";
+  finalResult.reason =
+    result.status === "error" ? result.reason : "windows-task-autostart-restore-failed";
+  finalResult.recovery = unsafeUpdateRecovery(finalResult.recovery);
+  finalResult.steps = finalResult.steps.concat({
+    name: "windows-task-autostart-recovery",
+    command: "openclaw update",
+    cwd: finalResult.root ?? params.root,
+    durationMs: 0,
+    exitCode: 1,
+    stderrTail: formatErrorMessage(cause),
+  });
 }
 
 export async function resumePostUpdateWindowsAutoStart(

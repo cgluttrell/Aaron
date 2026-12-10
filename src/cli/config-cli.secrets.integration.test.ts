@@ -126,7 +126,7 @@ async function withExecDryRunConfigHarness(
 }
 
 describe("config cli secrets integration", () => {
-  it("redacts inline env reads and preserves values when saving the displayed map", async () => {
+  it("redacts inline env reads and preserves the values when saving the displayed map", async () => {
     const vars = { REDACTION_TEST_INLINE: "synthetic-inline-value" };
     const envSnapshot = captureEnv([...Object.keys(vars), "REDACTION_TEST_NEW"]);
     try {
@@ -136,6 +136,8 @@ describe("config cli secrets integration", () => {
           expect(logs.at(-1)).toContain("__OPENCLAW_REDACTED__");
           expect(logs.at(-1)).not.toContain(vars.REDACTION_TEST_INLINE);
         }
+        await run("get", "env.vars.REDACTION_TEST_INLINE");
+        expect(logs.at(-1)?.trim()).toBe("__OPENCLAW_REDACTED__");
         await run("get", "env.vars", "--json");
         const displayed = JSON.parse(logs.at(-1)!);
         await set(

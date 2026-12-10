@@ -29,15 +29,7 @@ export async function securityReviewRollout({ api, owner, repo, pullRequest }) {
   if (rolloutPullRequest === undefined) {
     return { mode: "enforced" };
   }
-  let rollout;
-  try {
-    rollout = await api.request(`/repos/${owner}/${repo}/pulls/${rolloutPullRequest}`);
-  } catch (error) {
-    if (error?.status === 404) {
-      return { mode: "inactive" };
-    }
-    throw error;
-  }
+  const rollout = await api.request(`/repos/${owner}/${repo}/pulls/${rolloutPullRequest}`);
   if (
     rollout?.number !== rolloutPullRequest ||
     rollout.base?.ref !== "main" ||

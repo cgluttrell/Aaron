@@ -13,8 +13,10 @@ import type {
   TextContent,
   ThinkingContent,
   ToolCall,
+  Tool,
 } from "../types.js";
 import { notifyLlmRequestActivity } from "../utils/llm-request-activity.js";
+import { mapGoogleToolArguments } from "./google-tool-parameters.js";
 
 // Only Google-owned resource spellings identify the same model.
 const GOOGLE_MODEL_RESOURCE_PREFIX =
@@ -100,6 +102,7 @@ export async function consumeGoogleGenerateContentStream(params: {
   chunks: AsyncIterable<GoogleStreamChunk>;
   model: Model;
   output: AssistantMessage;
+  tools?: Tool[];
   stream: WritableTransportStream;
   signal?: AbortSignal;
   nextToolCallId: (name: string | undefined) => string;
@@ -170,6 +173,16 @@ export async function consumeGoogleGenerateContentStream(params: {
       const outputTokens = knownUsage.candidatesTokenCount + knownUsage.thoughtsTokenCount;
       params.output.usage = {
         ...createEmptyTransportUsage(),
+        usageReport: {
+          state:
+            sawTerminalReason ||
+            chunk.candidates?.some(
+              (candidate) =>
+                candidate.finishReason && candidate.finishReason !== "FINISH_REASON_UNSPECIFIED",
+            )
+              ? "available"
+              : "unavailable",
+        },
         input: Math.max(0, promptTokens - cacheRead) + toolUsePromptTokens,
         output: outputTokens,
         cacheRead,
@@ -304,7 +317,12 @@ export async function consumeGoogleGenerateContentStream(params: {
             type: "toolCall",
             id: needsNewId ? params.nextToolCallId(part.functionCall.name) : providedId,
             name: part.functionCall.name || "",
-            arguments: part.functionCall.args ?? {},
+            arguments: mapGoogleToolArguments(
+              params.tools,
+              part.functionCall.name || "",
+              part.functionCall.args ?? {},
+              "decode",
+            ),
             ...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),
           };
 
@@ -315,11 +333,15 @@ export async function consumeGoogleGenerateContentStream(params: {
             contentIndex: blockIndex(),
             partial: params.output,
           });
+          const streamingCall = { ...toolCall, partialJson: JSON.stringify(toolCall.arguments) };
           params.stream.push({
             type: "toolcall_delta",
             contentIndex: blockIndex(),
-            delta: JSON.stringify(toolCall.arguments),
-            partial: params.output,
+            delta: streamingCall.partialJson,
+            partial: {
+              ...params.output,
+              content: [...params.output.content.slice(0, -1), streamingCall],
+            },
           });
           params.stream.push({
             type: "toolcall_end",

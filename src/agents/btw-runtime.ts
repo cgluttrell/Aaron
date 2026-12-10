@@ -1,35 +1,43 @@
-/** Runtime preparation for /btw side questions. */
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import type { GetReplyOptions } from "../auto-reply/get-reply-options.types.js";
 import type { ReplyPayload } from "../auto-reply/reply-payload.js";
-import {
-  buildReplyUsageState,
-  recordReplyUsageState,
-} from "../auto-reply/reply/reply-usage-state.js";
-import type { ReasoningLevel, ThinkLevel } from "../auto-reply/thinking.js";
-import type { ChatType } from "../channels/chat-type.js";
+import type { ThinkLevel } from "../auto-reply/thinking.js";
 import type { SessionEntry as StoredSessionEntry } from "../config/sessions.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { emitTrustedDiagnosticEvent, isDiagnosticsEnabled } from "../infra/diagnostic-events.js";
 import type { ImageContent, Message, Model, TextContent } from "../llm/types.js";
 import { withPluginRuntimeGenerationScope } from "../plugins/runtime/generation-scope.js";
+import { omitRecordedModelPrompt } from "../sessions/user-turn-transcript.message.js";
 import { runWithAsyncWorkResources } from "../shared/async-work-resources.js";
-import { prepareSystemAgentRunAdmission } from "./admitted-run-context.js";
+import {
+  prepareSystemAgentRunAdmission,
+  type AdmittedRunOperatorAuthority,
+} from "./admitted-run-context.js";
 import { resolveExternalCliAuthOverlayScopeFromSelection } from "./auth-profiles/external-cli-auth-selection.js";
+import { createEmptyAuthProfileStore } from "./auth-profiles/runtime-snapshot-owner.js";
 import { resolveSessionAuthSelection } from "./auth-profiles/session-override.js";
 import type { AuthProfileStore } from "./auth-profiles/types.js";
 import { reconcileAuthProfileQuotaBlocks } from "./auth-profiles/usage.js";
 import { buildBtwCliPrompt, buildBtwSystemPrompt } from "./btw-prompts.js";
-import { normalizeBtwContentBlocks, resolveBtwSessionTranscriptPath } from "./btw-transcript.js";
+import { normalizeBtwContentBlocks } from "./btw-transcript.js";
 import { executePreparedCliRun } from "./cli-runner/execute.runtime.js";
 import { prepareCliRunContext } from "./cli-runner/prepare.runtime.js";
-import type { BlockReplyChunking } from "./embedded-agent-block-chunker.js";
+import { createNativeModelOwnedRuntimeModel } from "./defaults.js";
 import { resolveModelAsync } from "./embedded-agent-runner/model.js";
-import type { AgentHarness } from "./harness/types.js";
+import {
+  preparePluginHarnessToolPolicies,
+  resolvePluginHarnessPolicyToolsAllow,
+} from "./harness/execution-environment.js";
+import { readSessionRuntimeOwnershipAsync } from "./harness/session-runtime-ownership.js";
+import type {
+  AgentHarness,
+  AgentHarnessSessionRuntimeOwnership,
+  AgentHarnessSideQuestionParamsV2,
+} from "./harness/types.js";
 import type { ImageSanitizationLimits } from "./image-sanitization.js";
 import {
-  ensureAuthProfileStore,
-  ensureAuthProfileStoreWithoutExternalProfiles,
+  ensureAuthProfileStoreAsync,
+  ensureAuthProfileStoreWithoutExternalProfilesAsync,
 } from "./model-auth.js";
 import { isOpenAIProvider } from "./openai-routing.js";
 import {
@@ -37,6 +45,7 @@ import {
   type PreparedModelRuntimeSnapshot,
   type PreparedModelRuntimeStores,
 } from "./prepared-model-runtime.js";
+import { buildAgentRuntimeAuthPlan } from "./runtime-plan/auth.js";
 import { materializePreparedRuntimeModel } from "./runtime-plan/materialize-model.js";
 import { prepareAgentRuntimeAuth } from "./runtime-plan/prepare-auth.js";
 import {
@@ -44,13 +53,12 @@ import {
   resolvePreparedRuntimeModelAuth,
 } from "./runtime-plan/resolve-auth.js";
 import type { AgentRuntimeAuthPlan } from "./runtime-plan/types.js";
+import type { SandboxContext } from "./sandbox/types.js";
 import { resolveAgentTimeoutMs } from "./timeout.js";
 import { sanitizeImageBlocks } from "./tool-images.js";
-import { hasBillableUsage, toDiagnosticUsage, type NormalizedUsage } from "./usage.js";
-
+import { normalizeUsage, type NormalizedUsage } from "./usage.js";
 // Planning and immediate resolution share one scoped snapshot so provider
 // bindings and cooldown decisions cannot diverge inside a side question.
-
 export async function prepareBtwRuntimeAuth(params: {
   cfg: OpenClawConfig;
   model: Model;
@@ -64,14 +72,17 @@ export async function prepareBtwRuntimeAuth(params: {
 }) {
   const { model } = params;
   const storeOptions = { profileId: params.authProfileId, allowKeychainPrompt: false };
-  const loadStore = (externalCliProviderIds?: readonly string[]) =>
+  const loadStore = async (externalCliProviderIds?: readonly string[]) =>
     externalCliProviderIds
-      ? ensureAuthProfileStore(params.agentDir, { ...storeOptions, externalCliProviderIds })
-      : ensureAuthProfileStoreWithoutExternalProfiles(params.agentDir, storeOptions);
+      ? await ensureAuthProfileStoreAsync(params.agentDir, {
+          ...storeOptions,
+          externalCliProviderIds,
+        })
+      : await ensureAuthProfileStoreWithoutExternalProfilesAsync(params.agentDir, storeOptions);
   let store: AuthProfileStore;
   let ignoreAutoPreferredProfile = false;
   if (isOpenAIProvider(model.provider)) {
-    store = loadStore(["openai"]);
+    store = await loadStore(["openai"]);
   } else {
     const selection = {
       provider: model.provider,
@@ -83,14 +94,14 @@ export async function prepareBtwRuntimeAuth(params: {
         params.authProfileIdSource === "user" ? params.authProfileId : undefined,
     };
     let externalCliAuthScope = resolveExternalCliAuthOverlayScopeFromSelection(selection);
-    store = loadStore(externalCliAuthScope.providerIds);
+    store = await loadStore(externalCliAuthScope.providerIds);
     if (!externalCliAuthScope.providerIds) {
       externalCliAuthScope = resolveExternalCliAuthOverlayScopeFromSelection({
         ...selection,
         store,
       });
       if (externalCliAuthScope.providerIds) {
-        store = loadStore(externalCliAuthScope.providerIds);
+        store = await loadStore(externalCliAuthScope.providerIds);
       }
     }
     ignoreAutoPreferredProfile = externalCliAuthScope.ignoreAutoPreferredProfile;
@@ -120,24 +131,19 @@ export async function prepareBtwRuntimeAuth(params: {
 }
 
 function isBtwTextBlock(block: unknown): block is TextContent {
-  if (!block || typeof block !== "object") {
-    return false;
-  }
-  // SAFETY: the guard above establishes a non-null object; only optional fields are inspected.
-  const record = block as { type?: unknown; text?: unknown };
-  return normalizeLowercaseStringOrEmpty(record.type) === "text" && typeof record.text === "string";
+  return (
+    isRecord(block) &&
+    normalizeLowercaseStringOrEmpty(block.type) === "text" &&
+    typeof block.text === "string"
+  );
 }
 
 function isBtwImageBlock(block: unknown): block is ImageContent {
-  if (!block || typeof block !== "object") {
-    return false;
-  }
-  // SAFETY: the guard above establishes a non-null object; only optional fields are inspected.
-  const record = block as { type?: unknown; data?: unknown; mimeType?: unknown };
   return (
-    normalizeLowercaseStringOrEmpty(record.type) === "image" &&
-    typeof record.data === "string" &&
-    typeof record.mimeType === "string"
+    isRecord(block) &&
+    normalizeLowercaseStringOrEmpty(block.type) === "image" &&
+    typeof block.data === "string" &&
+    typeof block.mimeType === "string"
   );
 }
 
@@ -145,10 +151,11 @@ async function sanitizeBtwUserMessage(params: {
   message: Extract<Message, { role: "user" }>;
   imageLimits: ImageSanitizationLimits;
 }): Promise<Extract<Message, { role: "user" }> | undefined> {
-  if (typeof params.message.content === "string") {
-    return params.message;
+  const message = omitRecordedModelPrompt(params.message);
+  if (typeof message.content === "string") {
+    return message;
   }
-  const blocks = normalizeBtwContentBlocks(params.message.content);
+  const blocks = normalizeBtwContentBlocks(message.content);
   if (!blocks) {
     return undefined;
   }
@@ -173,7 +180,7 @@ async function sanitizeBtwUserMessage(params: {
     return undefined;
   }
   return {
-    ...params.message,
+    ...message,
     content,
   };
 }
@@ -181,31 +188,17 @@ async function sanitizeBtwUserMessage(params: {
 function sanitizeBtwAssistantMessage(
   message: Extract<Message, { role: "assistant" }>,
 ): Extract<Message, { role: "assistant" }> | undefined {
-  // SAFETY: persisted transcripts can contain legacy string content outside the current message type.
-  const rawContent = (message as { content?: unknown }).content;
+  const rawContent: unknown = message.content;
+  let content: TextContent[];
   if (typeof rawContent === "string") {
-    const trimmed = rawContent.trim();
-    return trimmed.length > 0
-      ? {
-          ...message,
-          content: [{ type: "text", text: trimmed }],
-        }
-      : undefined;
+    const text = rawContent.trim();
+    content = text ? [{ type: "text", text }] : [];
+  } else {
+    content = (normalizeBtwContentBlocks(rawContent) ?? []).flatMap((block): TextContent[] =>
+      isBtwTextBlock(block) ? [{ type: "text", text: block.text }] : [],
+    );
   }
-  const blocks = normalizeBtwContentBlocks(rawContent);
-  if (!blocks) {
-    return undefined;
-  }
-  const content = blocks.flatMap((block): TextContent[] =>
-    isBtwTextBlock(block) ? [{ type: "text", text: block.text }] : [],
-  );
-  if (content.length === 0) {
-    return undefined;
-  }
-  return {
-    ...message,
-    content,
-  };
+  return content.length > 0 ? { ...message, content } : undefined;
 }
 
 export async function toSimpleContextMessages(params: {
@@ -214,11 +207,8 @@ export async function toSimpleContextMessages(params: {
 }): Promise<Message[]> {
   const contextMessages: Message[] = [];
   for (const message of params.messages) {
-    if (!message || typeof message !== "object") {
-      continue;
-    }
-    // SAFETY: the guard above establishes a non-null object; only the optional discriminator is read.
-    const role = (message as { role?: unknown }).role;
+    // Read the role without narrowing `message`; the casts below are from the transcript entry.
+    const role = isRecord(message) ? message.role : undefined;
     if (role !== "user" && role !== "assistant") {
       continue;
     }
@@ -226,14 +216,14 @@ export async function toSimpleContextMessages(params: {
     // messages and strip hidden reasoning/tool replay data.
     let sanitizedMessage: Message | undefined;
     if (role === "user") {
-      // SAFETY: the runtime discriminator check above establishes the user-message variant.
+      // SAFETY: transcript entries with role "user" are persisted user Messages; only content is read and replaced.
       const userMessage = message as Extract<Message, { role: "user" }>;
       sanitizedMessage = await sanitizeBtwUserMessage({
         message: userMessage,
         imageLimits: params.imageLimits,
       });
     } else {
-      // SAFETY: the only remaining admitted discriminator is the assistant-message variant.
+      // SAFETY: transcript entries with role "assistant" are persisted assistant Messages; only content is read and replaced.
       const assistantMessage = message as Extract<Message, { role: "assistant" }>;
       sanitizedMessage = sanitizeBtwAssistantMessage(assistantMessage);
     }
@@ -324,6 +314,7 @@ export async function resolveBtwPreparedRuntimeAuth(
 
 export async function resolveRuntimeModel(params: {
   abortSignal?: AbortSignal;
+  assertCurrent?: () => void;
   provider: string;
   model: string;
   agentId: string;
@@ -343,11 +334,37 @@ export async function resolveRuntimeModel(params: {
   runtimeAuthPreparation: BtwRuntimeAuthPreparation;
   authStorage: PreparedModelRuntimeStores["authStorage"];
   modelRegistry: PreparedModelRuntimeStores["modelRegistry"];
+  nativeOwnership?: AgentHarnessSessionRuntimeOwnership;
 }> {
   const preparedModelRuntime = params.preparedModelRuntime;
   const { config: cfg, agentDir, workspaceDir } = preparedModelRuntime;
+  // Model, credentials, and tool policy must share the native owner's prepared tuple.
+  const nativeOwnership = await readSessionRuntimeOwnershipAsync({ ...params, config: cfg });
+  const modelRef = nativeOwnership?.modelRef ?? params;
   const { authStorage, modelRegistry } = preparedModelRuntime.createStores();
-  const resolution = await resolveModelAsync(params.provider, params.model, agentDir, cfg, {
+  if (nativeOwnership?.auth === "native") {
+    const plan = buildAgentRuntimeAuthPlan({
+      provider: modelRef.provider,
+      modelId: modelRef.model,
+      config: cfg,
+      workspaceDir,
+      metadataSnapshot: preparedModelRuntime.metadataSnapshot,
+      harnessId: params.harnessId,
+      allowHarnessAuthProfileForwarding: false,
+    });
+    return {
+      model: createNativeModelOwnedRuntimeModel({
+        provider: modelRef.provider,
+        modelId: modelRef.model,
+      }),
+      authProfileStore: createEmptyAuthProfileStore(),
+      runtimeAuthPreparation: { plan, attempts: [{ kind: "implicit", plan }] },
+      authStorage,
+      modelRegistry,
+      nativeOwnership,
+    };
+  }
+  const resolution = await resolveModelAsync(modelRef.provider, modelRef.model, agentDir, cfg, {
     abortSignal: params.abortSignal,
     authStorage,
     modelRegistry,
@@ -361,7 +378,7 @@ export async function resolveRuntimeModel(params: {
   });
   let model = resolution.model;
   if (!model) {
-    throw new Error(resolution.error ?? `Unknown model: ${params.provider}/${params.model}`);
+    throw new Error(resolution.error ?? `Unknown model: ${modelRef.provider}/${modelRef.model}`);
   }
   const runtimeProvider = model.provider;
   const runtimeModelId = model.id;
@@ -371,7 +388,6 @@ export async function resolveRuntimeModel(params: {
     provider: runtimeProvider,
     modelId: runtimeModelId,
     agentId: params.agentId,
-    harnessRuntime: params.harnessId,
     agentDir,
     sessionEntry: params.sessionEntry,
     sessionStore: params.sessionStore,
@@ -409,133 +425,66 @@ export async function resolveRuntimeModel(params: {
     runtimeAuthPreparation,
     authStorage,
     modelRegistry,
+    nativeOwnership,
   };
 }
 
-export type RunBtwSideQuestionParams = {
-  cfg: OpenClawConfig;
+export type RunBtwSideQuestionParams = Omit<
+  AgentHarnessSideQuestionParamsV2,
+  | "hostCapabilities"
+  | "sandbox"
+  | "preparedModelRuntime"
+  | "runtimeModel"
+  | "preparedRuntimeAuth"
+  | "expectedSessionRuntimeOwnership"
+  | "preparedWebSearchPolicy"
+  | "sessionId"
+  | "sessionFile"
+  | "agentId"
+  | "workspaceDir"
+  | "toolsAllow"
+  | "authProfileId"
+  | "authProfileIdSource"
+> & {
   agentId: string;
-  agentDir: string;
-  provider: string;
-  model: string;
-  question: string;
-  images?: ImageContent[];
-  sessionEntry: StoredSessionEntry;
-  sessionStore?: Record<string, StoredSessionEntry>;
-  sessionKey?: string;
-  sandboxSessionKey?: string;
+  assertCurrent?: () => void;
+  operatorAuthority?: AdmittedRunOperatorAuthority;
+  /** Background consumers collect usage without recording a user-facing reply. */
+  onUsage?: (usage: NormalizedUsage | undefined) => void;
   /**
    * Set by gateway-hosted callers so the prepared runtime resolves the owner the
    * gateway published. Left unset by local callers such as the embedded TUI,
    * which must not borrow the active registry's subagent and node capabilities.
    */
   allowGatewaySubagentBinding?: boolean;
-  storePath?: string;
-  resolvedThinkLevel?: ThinkLevel;
-  resolvedReasoningLevel: ReasoningLevel;
-  blockReplyChunking?: BlockReplyChunking;
-  resolvedBlockStreamingBreak?: "text_end" | "message_end";
-  opts?: GetReplyOptions;
-  isNewSession: boolean;
-  messageChannel?: string;
-  messageProvider?: string;
-  chatType?: ChatType;
-  agentAccountId?: string;
-  messageTo?: string;
-  messageThreadId?: string | number;
-  chatId?: string;
-  messageActionTurnCapability?: string;
-  groupId?: string | null;
-  groupChannel?: string | null;
-  groupSpace?: string | null;
-  memberRoleIds?: string[];
-  spawnedBy?: string | null;
-  senderId?: string | null;
-  senderName?: string | null;
-  senderUsername?: string | null;
-  senderE164?: string | null;
-  senderIsOwner?: boolean;
-  currentChannelId?: string;
   /** Internal execution identity; never reuse a parent/correlation run id. */
   authorityRunId?: string;
 };
 
-export function resolveBtwTranscript(params: RunBtwSideQuestionParams) {
-  const sessionId = params.sessionEntry.sessionId?.trim();
-  if (!sessionId) {
-    throw new Error("No active session context.");
-  }
-  const sessionFile = resolveBtwSessionTranscriptPath({
-    sessionId,
-    sessionEntry: params.sessionEntry,
-    sessionKey: params.sessionKey,
-    storePath: params.storePath,
-  });
-  if (!sessionFile) {
-    throw new Error("No active session transcript.");
-  }
-  return { sessionId, sessionFile };
-}
-
-export function createBtwRuntimeSelectionResolver(params: {
-  request: RunBtwSideQuestionParams;
-  sessionAgentId: string;
-  harness: AgentHarness;
-  preparedModelRuntime: PreparedModelRuntimeSnapshot;
-}) {
-  let selection: Awaited<ReturnType<typeof resolveRuntimeModel>> | undefined;
-  return async () => {
-    selection ??= await resolveRuntimeModel({
-      abortSignal: params.request.opts?.abortSignal,
-      provider: params.request.provider,
-      model: params.request.model,
-      agentId: params.sessionAgentId,
-      sessionEntry: params.request.sessionEntry,
-      sessionStore: params.request.sessionStore,
-      sessionKey: params.request.sessionKey,
-      storePath: params.request.storePath,
-      isNewSession: params.request.isNewSession,
-      harnessId: params.harness.id,
-      harnessAuthBootstrap: params.harness.authBootstrap,
-      preparedModelRuntime: params.preparedModelRuntime,
-    });
-    return selection;
-  };
-}
-
-export function createBtwUsageRecorder(params: {
-  request: RunBtwSideQuestionParams;
-  sessionAgentId: string;
-  sessionId: string;
-}) {
-  return (runtimeModel: Model, usage?: NormalizedUsage) => {
-    if (!hasBillableUsage(usage)) {
-      return;
-    }
-    const usageState = buildReplyUsageState({
-      config: params.request.cfg,
-      agentDir: params.request.agentDir,
-      agentId: params.sessionAgentId,
-      sessionId: params.sessionId,
-      provider: runtimeModel.provider,
-      model: runtimeModel.id,
-      chatType: params.request.chatType,
-      usage,
-    });
-    recordReplyUsageState(params.request.opts?.runId, usageState);
-    if (isDiagnosticsEnabled(params.request.cfg)) {
-      emitTrustedDiagnosticEvent({
-        type: "model.usage",
-        sessionKey: params.request.sessionKey,
-        sessionId: params.sessionId,
-        channel: params.request.messageChannel,
-        agentId: params.sessionAgentId,
-        provider: runtimeModel.provider,
-        model: runtimeModel.id,
-        usage: toDiagnosticUsage(usage),
-        costUsd: usageState.turnUsd,
-      });
-    }
+export async function prepareBtwHarnessToolPolicies(
+  params: RunBtwSideQuestionParams & {
+    sessionId: string;
+    runtimeModel: Model;
+    nativeOwnership?: AgentHarnessSessionRuntimeOwnership;
+    sandbox: SandboxContext | null;
+  },
+) {
+  const policies = await preparePluginHarnessToolPolicies(
+    {
+      ...params,
+      config: params.cfg,
+      provider: params.runtimeModel.provider,
+      modelId: params.runtimeModel.id,
+    },
+    undefined,
+    undefined,
+    params.nativeOwnership
+      ? (params.nativeOwnership.modelRef ?? null)
+      : { provider: params.runtimeModel.provider, model: params.runtimeModel.id },
+  );
+  return {
+    toolsAllow: resolvePluginHarnessPolicyToolsAllow(policies),
+    webSearchPolicy: policies.webSearchPolicy,
   };
 }
 
@@ -560,6 +509,7 @@ export async function runCliBtwSideQuestion(params: {
   messageProvider?: string;
   currentChannelId?: string;
   authorityRunId: string;
+  onUsage?: (usage: NormalizedUsage | undefined) => void;
 }): Promise<ReplyPayload> {
   const timeoutMs = resolveAgentTimeoutMs({
     cfg: params.cfg,
@@ -585,12 +535,7 @@ export async function runCliBtwSideQuestion(params: {
       sessionFile: params.sessionFile,
       workspaceDir: params.workspaceDir,
       config: params.cfg,
-      prompt: buildBtwCliPrompt({
-        messages: params.messages,
-        question: params.question,
-        imageCount: params.imageCount,
-        inFlightPrompt: params.inFlightPrompt,
-      }),
+      prompt: buildBtwCliPrompt(params),
       extraSystemPrompt: buildBtwSystemPrompt(),
       executionMode: "side-question",
       provider: params.cliProvider,
@@ -611,6 +556,7 @@ export async function runCliBtwSideQuestion(params: {
     if (!text) {
       throw new Error(`/btw side question via ${params.cliProvider} produced no answer.`);
     }
+    params.onUsage?.(normalizeUsage(output.usage));
     return { text };
   } finally {
     try {
@@ -635,5 +581,3 @@ export async function withBtwPreparedRuntime(
     });
   });
 }
-
-/** Answers a side question using sanitized session context and no tool execution. */

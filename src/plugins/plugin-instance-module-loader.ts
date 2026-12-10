@@ -1,9 +1,10 @@
 import fs from "node:fs";
-import Module, { createRequire, isBuiltin } from "node:module";
+import { createRequire, isBuiltin } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isMainThread, workerData } from "node:worker_threads";
 import type { JitiOptions, JitiResolveOptions } from "jiti";
+import { isNativeEsmPackage } from "../infra/native-module-format.js";
 import { isPathInside } from "../infra/path-guards.js";
 import { resolveGlobalMap, resolveGlobalSingleton } from "../shared/global-singleton.js";
 import { createJiti } from "./jiti-factory.js";
@@ -20,6 +21,10 @@ import {
   type PluginGenerationArtifact,
 } from "./plugin-generation-artifact.js";
 import { pluginInstanceInvocation } from "./plugin-instance-invocation.js";
+import {
+  registerPluginInstanceModuleResolver,
+  retainedNativeEsmOwners,
+} from "./plugin-instance-module-resolver.js";
 import { getPluginInstanceOwner } from "./plugin-instance-scope.js";
 import { getCachedPluginModuleLoader } from "./plugin-module-loader-cache.js";
 import {
@@ -32,23 +37,24 @@ import { bindSharedPluginModuleLoader } from "./plugin-shared-module-loader.js";
 import {
   buildPluginTypeScriptSource,
   PLUGIN_SOURCE_RESOLVE_PREFIX,
-  type PluginSourceBuild,
   type PluginSourceFile,
   type PluginSourceLoadMode,
 } from "./plugin-source-build.js";
 import { inspectPluginTypeScriptExecutionFacts } from "./plugin-source-references.js";
+import { captureBundledPluginStateOperationModules } from "./plugin-state-operation-module-loader.js";
+import { bindPluginStateOperationModuleSource } from "./plugin-state-operation-source.js";
 import type { PluginRegistry } from "./registry-types.js";
 import { getPluginRuntimeLoadContextState } from "./runtime/load-context-state.js";
 import { preparePluginLoaderAliases, isPluginSdkAliasSpecifier } from "./sdk-alias.js";
+import { recordPluginSdkDeprecatedImport } from "./sdk-deprecated-imports.js";
 
-type SourceBuilds = Map<string, PluginSourceBuild>;
+type SourceBuilds = Map<string, ReturnType<typeof buildPluginTypeScriptSource>>;
 type RetainedNativeEsm = {
   artifact?: PluginGenerationArtifact;
   builds: SourceBuilds;
   modules: Map<string, unknown>;
   loaded: boolean;
   owners: Set<PluginInstanceModuleLoaderParams["instance"]>;
-  knownOwners: WeakSet<PluginInstanceModuleLoaderParams["instance"]>;
 };
 
 const retainedNativeEsmModules = resolveGlobalMap<string, RetainedNativeEsm>(
@@ -90,6 +96,10 @@ type RetainedNativeEsmTarget = Pick<
 > & { registry: PluginRegistry | undefined };
 
 function retainedNativeEsmLocation(target: RetainedNativeEsmTarget) {
+  // Bundled modules use the shared host loader; embedded entries may have no disk file.
+  if (target.origin === "bundled") {
+    return undefined;
+  }
   // Explicit recovery keeps its own source custody and must not join an installed entry.
   if (target.nativeRecovery || target.recoverySourceMap) {
     return undefined;
@@ -131,6 +141,12 @@ function retainedNativeEsmLocation(target: RetainedNativeEsmTarget) {
   };
 }
 
+/** Whether a load would reuse an already captured and retained native ESM artifact. */
+export function hasRetainedNativeEsmArtifact(target: RetainedNativeEsmTarget): boolean {
+  const location = retainedNativeEsmLocation(target);
+  return location !== undefined && location.entries.get(location.key)?.artifact !== undefined;
+}
+
 function retainedNativeEsmFor(
   params: PluginInstanceModuleLoaderParams,
 ): RetainedNativeEsm | undefined {
@@ -149,35 +165,10 @@ function retainedNativeEsmFor(
       modules: new Map(),
       loaded: false,
       owners: new Set(),
-      knownOwners: new WeakSet(),
     };
     entries.set(key, retained);
   }
   return retained;
-}
-
-function isNativeEsmPackage(source: string): boolean {
-  let directory = path.dirname(source);
-  while (true) {
-    const manifest = path.join(directory, "package.json");
-    if (fs.existsSync(manifest)) {
-      try {
-        const parsed: unknown = JSON.parse(fs.readFileSync(manifest, "utf8"));
-        return (
-          typeof parsed === "object" &&
-          parsed !== null &&
-          Object.getOwnPropertyDescriptor(parsed, "type")?.value === "module"
-        );
-      } catch {
-        return false;
-      }
-    }
-    const parent = path.dirname(directory);
-    if (parent === directory) {
-      return false;
-    }
-    directory = parent;
-  }
 }
 
 function retainedNativeEsmOwner(retained: RetainedNativeEsm) {
@@ -226,7 +217,7 @@ function ownsNativeEsmResolution(
   if (!requested) {
     return true;
   }
-  if (!retained.knownOwners.has(requested)) {
+  if (retainedNativeEsmOwners.get(requested) !== retained) {
     return false;
   }
   if (!retained.owners.has(requested)) {
@@ -270,6 +261,16 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
       rootDir: params.rootDir,
       cache,
       loader,
+      source:
+        params.stateOperations === false
+          ? undefined
+          : captureBundledPluginStateOperationModules({
+              rootDir: params.rootDir,
+              source: params.source,
+              devSourceRoot: params.devSourceRoot,
+              pluginSdkResolution: params.pluginSdkResolution,
+              preparedArtifact: params.preparedArtifact?.artifact,
+            }),
     });
     return;
   }
@@ -279,12 +280,16 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
   const sourceBuilds: SourceBuilds = retained?.builds ?? new Map();
   const { sourceForOutput, moduleSource } = createSourceOutputLookup(sourceBuilds);
   retained?.owners.add(params.instance);
-  retained?.knownOwners.add(params.instance);
+  if (retained) {
+    retainedNativeEsmOwners.set(params.instance, retained);
+  }
   const reusedArtifact = retained?.artifact;
   let artifact: PluginGenerationArtifact;
   try {
+    params.preparedArtifact?.attachModuleSource(moduleSource);
     artifact =
       reusedArtifact ??
+      params.preparedArtifact?.artifact ??
       capturePluginGenerationArtifact(
         params.rootDir,
         params.standalone ? params.source : undefined,
@@ -355,6 +360,7 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
   if (aliases.packageRoot && !reusedArtifact) {
     artifact.linkHost(aliases.packageRoot);
   }
+  bindPluginStateOperationModuleSource({ ...params, artifact });
   installOpenClawPluginSdkNativeResolver({
     moduleUrl: import.meta.url,
     pluginModulePath: params.source,
@@ -435,11 +441,6 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
   const tsconfigPaths = entryPaths.resolver.options.tsconfigPaths;
   const demandedModules = new Map<string, { url: string } | { error: unknown }>();
   let resolvingPaths = false;
-  const includeSources = (additions: readonly string[]) => {
-    for (const build of sourceBuilds.values()) {
-      build.include(additions);
-    }
-  };
   const prepareSource = (
     filename: string,
     mode?: PluginSourceLoadMode,
@@ -452,13 +453,16 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
     return params.instance.run(() => {
       let build = sourceBuilds.get(root);
       if (!build) {
-        build = buildPluginTypeScriptSource(root);
+        build = buildPluginTypeScriptSource(root, artifact.executionAlias, artifact.sourceText);
         sourceBuilds.set(root, build);
       }
       return build.resolve(filename, mode, nativeFormat);
     });
   };
-  const hooks = Module.registerHooks({
+  // Captured sources and compiled outputs share this instance's private namespace.
+  const boundaryUrl = pathToFileURL(artifact.boundaryRoot + path.sep).href;
+  const unregister = registerPluginInstanceModuleResolver(boundaryUrl, {
+    instance: params.instance,
     resolve(specifier, context, nextResolve) {
       if (retained && !ownsNativeEsmResolution(retained, params.instance)) {
         return nextResolve(specifier, context);
@@ -466,7 +470,7 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
       // Lazy native imports outlive the binding call. Only this graph's importers
       // borrow its SDK alias cache; callbacks may otherwise use a newer registry.
       const parent = context.parentURL;
-      const parentEntry = parent?.startsWith("file:")
+      const parentEntry = parent?.startsWith(boundaryUrl)
         ? sourceForOutput(fileURLToPath(parent))
         : undefined;
       const parentSource = parentEntry?.source;
@@ -491,7 +495,7 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
             string | JitiResolveOptions,
           ];
           const query = typeof options === "string" ? { parentURL: options } : options;
-          includeSources(artifact.prepareDependency(parentSource, request));
+          artifact.prepareDependency(parentSource, request);
           let paths = pathResolvers.get(parentSource);
           if (!paths) {
             paths = createPaths(resolverSource, entryPaths.resolver.options);
@@ -578,7 +582,7 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
                   return { shortCircuit: true, url: demanded.url };
                 }
                 // A captured ancestor can contain another version; prepare this importer's lookup first.
-                includeSources(artifact.prepareDependency(parentSource, specifier));
+                artifact.prepareDependency(parentSource, specifier);
                 let resolutionFailure: unknown;
                 try {
                   const native = nextResolve(specifier, nativeContext);
@@ -613,7 +617,6 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
                   if (!captured) {
                     throw resolutionFailure;
                   }
-                  includeSources(captured.additions);
                   if ("retryNative" in captured) {
                     const native = nextResolve(specifier, nativeContext);
                     demandedModules.set(key, { url: native.url });
@@ -647,7 +650,13 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
               }),
             )
           : nextResolve(specifier, nativeContext);
-      if (resolved.url.startsWith("file:")) {
+      if (parentRoot && isPluginSdkAliasSpecifier(specifier)) {
+        recordPluginSdkDeprecatedImport(params.instance.pluginId, specifier);
+      }
+      if (
+        (parentRoot && resolved.url.startsWith("file:")) ||
+        resolved.url.startsWith(boundaryUrl)
+      ) {
         const resolvedFilename = fileURLToPath(resolved.url);
         const entry = sourceForOutput(resolvedFilename);
         const filename = entry.generated ? resolvedFilename : entry.source;
@@ -663,8 +672,7 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
           resolved = { ...resolved, importAttributes: { ...attributes, type: "json" } };
         }
         artifact.assertModuleAvailable(filename);
-        const additions = artifact.prepareModule(filename);
-        includeSources(additions);
+        artifact.prepareModule(filename);
         if (
           (isPluginSourceModulePath(filename) || filename.endsWith(".jsx")) &&
           artifact.moduleRoot(filename)
@@ -679,7 +687,7 @@ export function bindPluginInstanceModuleLoader(params: PluginInstanceModuleLoade
       return resolved;
     },
   });
-  params.instance.onModuleDispose(() => hooks.deregister());
+  params.instance.onModuleDispose(unregister);
   const results = new Map<string, { value: unknown } | { error: unknown }>();
   bindModuleLoader(
     (source) =>

@@ -6,10 +6,10 @@ import {
   replaceRedactPattern,
   type RedactMatch,
 } from "../../../src/logging/redact-pattern-runtime.js";
-import { DEFAULT_REDACT_PATTERNS } from "../../../src/logging/redact-patterns.js";
+import { BASE_REDACT_PATTERNS } from "../../../src/logging/redact-patterns-base.js";
 
 const URL_QUERY_PAIR_RE = /([?&])([^=&#\s]+)=([^&#\s"'<>]+)/gu;
-const SECRET_DETAIL_PATTERNS = DEFAULT_REDACT_PATTERNS.map((source) =>
+const SECRET_DETAIL_PATTERNS = BASE_REDACT_PATTERNS.map((source) =>
   typeof source === "string" ? new RegExp(...parseRedactPatternSource(source)) : source,
 );
 const SENSITIVE_TEXT_PATTERNS: Array<[RegExp, string]> = [
@@ -64,14 +64,12 @@ function redactMatch({ match, groups, input, offset }: RedactMatch): string {
   return `${match.slice(0, tokenOffset)}${masked}${match.slice(tokenOffset + token.length)}`;
 }
 
-function redactUrlQueryPairs(detail: string): string {
-  return detail.replace(URL_QUERY_PAIR_RE, (match, boundary: string, key: string, value: string) =>
-    isSensitiveUrlQueryParamName(key) ? `${boundary}${key}=${redactToken(value)}` : match,
-  );
-}
-
 export function redactToolDetail(detail: string): string {
-  let redacted = redactUrlQueryPairs(detail);
+  let redacted = detail.replace(
+    URL_QUERY_PAIR_RE,
+    (match, boundary: string, key: string, value: string) =>
+      isSensitiveUrlQueryParamName(key) ? `${boundary}${key}=${redactToken(value)}` : match,
+  );
   for (const pattern of SECRET_DETAIL_PATTERNS) {
     redacted = replaceRedactPattern(redacted, pattern, redactMatch);
   }
@@ -80,5 +78,3 @@ export function redactToolDetail(detail: string): string {
     redacted,
   );
 }
-
-export const redactToolPayloadText = redactToolDetail;

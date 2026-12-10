@@ -1,49 +1,22 @@
 /** @vitest-environment node */
-import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
-import { createStorageMock } from "../test-helpers/storage.ts";
+import { assert, beforeEach, describe, expect, it, vi } from "vitest";
+import { startConnect, useHandshakeHarness } from "./gateway-handshake.test-support.ts";
 import {
   getLatestWebSocket,
-  MockWebSocket,
-  stubWindowGlobals,
-  useNodeFakeTimers,
+  type MockWebSocket,
   wsInstances,
 } from "./gateway-socket.test-support.ts";
-import { GatewayBrowserClient, type GatewayBrowserClientOptions } from "./gateway.ts";
-const DEFAULT_GATEWAY_URL = "ws://127.0.0.1:18789";
+import type { GatewayBrowserClient } from "./gateway.ts";
+
+const createClient = useHandshakeHarness();
 beforeEach(() => {
-  const storage = createStorageMock();
-  vi.stubGlobal("localStorage", storage);
-  stubWindowGlobals(storage);
-  vi.stubGlobal("WebSocket", MockWebSocket);
-  // The heartbeat contract does not require device signing.
-  let requestSeq = 0;
-  vi.stubGlobal("crypto", { randomUUID: () => `heartbeat-request-${++requestSeq}` });
   vi.stubGlobal("document", {
     documentElement: { getAttribute: () => null },
     visibilityState: "visible",
   });
-  wsInstances.length = 0;
 });
-const clients: GatewayBrowserClient[] = [];
-afterEach(() => {
-  for (const client of clients.splice(0)) {
-    client.stop();
-  }
-  vi.restoreAllMocks();
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-});
-async function startConnect(client: GatewayBrowserClient, tickIntervalMs = 1_000) {
-  client.start();
-  const ws = getLatestWebSocket();
-  ws.emitOpen();
-  ws.emitMessage({
-    type: "event",
-    event: "connect.challenge",
-    payload: { nonce: "heartbeat-challenge", ts: 1_800_000_000_000 },
-  });
-  await vi.advanceTimersByTimeAsync(0);
-  const connectFrame = JSON.parse(ws.sent.at(-1) ?? "{}") as { id?: string };
+async function connect(client: GatewayBrowserClient, tickIntervalMs = 30_000) {
+  const { ws, connectFrame } = await startConnect(client, "heartbeat-challenge");
   ws.emitMessage({
     type: "res",
     id: connectFrame.id,
@@ -60,13 +33,6 @@ async function startConnect(client: GatewayBrowserClient, tickIntervalMs = 1_000
   return ws;
 }
 
-function createClient(options: Partial<GatewayBrowserClientOptions> = {}) {
-  useNodeFakeTimers();
-  const client = new GatewayBrowserClient({ url: DEFAULT_GATEWAY_URL, ...options });
-  clients.push(client);
-  return client;
-}
-
 function probes(ws: MockWebSocket): { id: string; method: string; params: unknown }[] {
   return ws.sent.map((frame) => JSON.parse(frame)).filter((frame) => frame.method === "health");
 }
@@ -76,7 +42,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     "keeps an idle socket open when its silence probe answers (ok=%s)",
     async (ok) => {
       const client = createClient();
-      const ws = await startConnect(client, 30_000);
+      const ws = await connect(client);
       await vi.advanceTimersByTimeAsync(59_999);
       expect(probes(ws)).toEqual([]);
       await vi.advanceTimersByTimeAsync(1);
@@ -97,16 +63,21 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
   it("retires a silent connection and schedules reconnect without a native close event", async () => {
     const onClose = vi.fn();
     const onReconnectScheduled = vi.fn();
-    const client = createClient({ onClose, onReconnectScheduled });
-    const ws = await startConnect(client, 30_000);
+    const client = createClient({
+      onClose,
+      onReconnectScheduled,
+    });
+    const ws = await connect(client);
     expect(client.connected).toBe(true);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(probes(ws)).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(9_999);
     expect(ws.lastClose).toBeNull();
+    expect(probes(ws)).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(ws.lastClose).toEqual({ code: 4000, reason: "inbound silence probe timeout" });
     expect(client.connected).toBe(false);
+    expect(client.hello).toBeNull();
     expect(onClose).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         code: 4000,
@@ -124,7 +95,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     { type: "res", id: "unrelated-response", ok: true, payload: {} },
   ])("accepts other inbound traffic during the probe: $type", async (frame) => {
     const client = createClient();
-    const ws = await startConnect(client, 30_000);
+    const ws = await connect(client);
     await vi.advanceTimersByTimeAsync(65_000);
     expect(probes(ws)).toHaveLength(1);
     ws.emitMessage(frame);
@@ -135,29 +106,25 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     expect(probes(ws)).toHaveLength(2);
   });
 
-  it("probes fifteen seconds after a sent request even if it timed out after ten seconds", async () => {
+  it("probes five seconds after an unanswered send and reconnects within sixteen seconds", async () => {
     const client = createClient();
-    const ws = await startConnect(client, 30_000);
-    await vi.advanceTimersByTimeAsync(5_000);
-    const onSent = vi.fn();
+    const ws = await connect(client);
+    await vi.advanceTimersByTimeAsync(5_001);
     const request = client
-      .request("sessions.list", {}, { timeoutMs: 10_000, onSent })
+      .request("sessions.list", {}, { timeoutMs: 10_000 })
       .catch((error: unknown) => error);
-    expect(onSent).toHaveBeenCalledOnce();
-    expect(JSON.parse(ws.sent.at(-1)!).method).toBe("sessions.list");
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(await request).toMatchObject({ code: "CLIENT_TIMEOUT" });
     await vi.advanceTimersByTimeAsync(4_999);
     expect(probes(ws)).toEqual([]);
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(probes(ws)).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(10_000);
+    expect(await request).toMatchObject({ code: "CLIENT_TIMEOUT", requestSent: true });
     expect(ws.lastClose).toEqual({ code: 4000, reason: "inbound silence probe timeout" });
   });
 
   it("does not probe early after a sent request is answered quickly", async () => {
     const client = createClient();
-    const ws = await startConnect(client, 30_000);
+    const ws = await connect(client);
     await vi.advanceTimersByTimeAsync(5_000);
     const request = client.request("sessions.list", {}, { timeoutMs: 10_000 });
     const frame = JSON.parse(ws.sent.at(-1)!) as { id: string };
@@ -175,7 +142,7 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
     const visibility = document;
     Object.defineProperty(visibility, "visibilityState", { value: "hidden", writable: true });
     const client = createClient();
-    const ws = await startConnect(client, 30_000);
+    const ws = await connect(client);
     await vi.advanceTimersByTimeAsync(120_000);
     expect(probes(ws)).toEqual([]);
     expect(ws.lastClose).toBeNull();
@@ -190,8 +157,9 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
 
   it("cleans up an in-flight silence probe on stop and ignores its late response", async () => {
     const client = createClient();
-    const ws = await startConnect(client, 30_000);
+    const ws = await connect(client);
     await vi.advanceTimersByTimeAsync(60_000);
+    expect(probes(ws)).toHaveLength(1);
     const probe = probes(ws)[0];
     assert(probe);
     client.stop();
@@ -204,33 +172,14 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
 
   it("retires a closed socket's probe before the replacement connection is ready", async () => {
     const client = createClient();
-    const ws = await startConnect(client, 30_000);
+    const ws = await connect(client);
     await vi.advanceTimersByTimeAsync(60_000);
+    expect(probes(ws)).toHaveLength(1);
     const probe = probes(ws)[0];
     assert(probe);
     ws.emitClose(1006, "lost connection");
     await vi.advanceTimersByTimeAsync(1_000);
-    const replacement = getLatestWebSocket();
-    expect(replacement).not.toBe(ws);
-    replacement.emitOpen();
-    replacement.emitMessage({
-      type: "event",
-      event: "connect.challenge",
-      payload: { nonce: "heartbeat-challenge", ts: 1_800_000_000_000 },
-    });
-    await vi.advanceTimersByTimeAsync(0);
-    const connectFrame = JSON.parse(replacement.sent.at(-1) ?? "{}") as { id?: string };
-    replacement.emitMessage({
-      type: "res",
-      id: connectFrame.id,
-      ok: true,
-      payload: {
-        type: "hello-ok",
-        protocol: 4,
-        auth: { role: "operator", scopes: [] },
-        policy: { tickIntervalMs: 30_000 },
-      },
-    });
+    const replacement = await connect(client);
     ws.emitMessage({ type: "res", id: probe.id, ok: true, payload: {} });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(replacement.lastClose).toBeNull();
@@ -239,98 +188,78 @@ describe("GatewayBrowserClient heartbeat recovery", () => {
   });
 
   it("preserves a live transport through delayed application heartbeats and still detects a stale tab", async () => {
-    useNodeFakeTimers();
-    const client = new GatewayBrowserClient({ url: DEFAULT_GATEWAY_URL });
-    try {
-      const ws = await startConnect(client);
-      const request = client.request("wizard.next", {}, { timeoutMs: null });
-      void request.catch(() => undefined);
-      const requestFrame = JSON.parse(ws.sent.at(-1) ?? "{}") as { id?: string };
+    const client = createClient();
+    const ws = await connect(client, 1_000);
+    const request = client.request("wizard.next", {}, { timeoutMs: null });
+    void request.catch(() => undefined);
+    const requestFrame = JSON.parse(ws.sent.at(-1) ?? "{}") as { id?: string };
 
-      await vi.advanceTimersByTimeAsync(1_999);
-      expect(ws.lastClose).toBeNull();
-      expect(client.needsWakeReconnect).toBe(false);
-      await vi.advanceTimersByTimeAsync(501);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(ws.lastClose).toBeNull();
+    expect(client.needsWakeReconnect).toBe(false);
+    await vi.advanceTimersByTimeAsync(501);
 
-      expect(ws.lastClose).toBeNull();
-      expect(client.needsWakeReconnect).toBe(true);
-      for (let round = 0; round < 3; round += 1) {
-        await vi.advanceTimersByTimeAsync(round === 0 ? 2_500 : 5_000);
-        expect(probes(ws)).toHaveLength(round + 1);
-        ws.emitMessage({ type: "res", id: probes(ws).at(-1)!.id, ok: true, payload: {} });
-      }
-      expect(ws.lastClose).toBeNull();
-      expect(wsInstances).toHaveLength(1);
-      ws.emitMessage({ type: "event", event: "tick", seq: 1, payload: {} });
-      expect(client.needsWakeReconnect).toBe(false);
-      ws.emitMessage({ type: "res", id: requestFrame.id, ok: true, payload: { done: true } });
-      await expect(request).resolves.toEqual({ done: true });
-    } finally {
-      client.stop();
+    expect(ws.lastClose).toBeNull();
+    expect(client.needsWakeReconnect).toBe(true);
+    for (let round = 0; round < 3; round += 1) {
+      await vi.advanceTimersByTimeAsync(round === 0 ? 2_500 : 5_000);
+      expect(probes(ws)).toHaveLength(round + 1);
+      ws.emitMessage({ type: "res", id: probes(ws).at(-1)!.id, ok: true, payload: {} });
     }
+    expect(ws.lastClose).toBeNull();
+    expect(wsInstances).toHaveLength(1);
+    ws.emitMessage({ type: "event", event: "tick", seq: 1, payload: {} });
+    expect(client.needsWakeReconnect).toBe(false);
+    ws.emitMessage({ type: "res", id: requestFrame.id, ok: true, payload: { done: true } });
+    await expect(request).resolves.toEqual({ done: true });
   });
 
   it("keeps an in-flight upgrade through tab wake while the Gateway is stalled", async () => {
-    useNodeFakeTimers();
-    const client = new GatewayBrowserClient({ url: DEFAULT_GATEWAY_URL });
-    try {
-      client.start();
-      const ws = getLatestWebSocket();
-      // A stalled Gateway main thread has not answered the HTTP upgrade yet.
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(client.needsWakeReconnect).toBe(false);
+    const client = createClient();
+    client.start();
+    const ws = getLatestWebSocket();
+    // A stalled Gateway main thread has not answered the HTTP upgrade yet.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(client.needsWakeReconnect).toBe(false);
 
-      ws.emitClose(1006, "");
-      // Waiting out reconnect backoff is a valid wake reason.
-      expect(client.needsWakeReconnect).toBe(true);
-    } finally {
-      client.stop();
-    }
+    ws.emitClose(1006, "");
+    // Waiting out reconnect backoff is a valid wake reason.
+    expect(client.needsWakeReconnect).toBe(true);
   });
 
   it.each([Number.MAX_SAFE_INTEGER, 2 ** 32 + 1])(
     "clamps the advertised heartbeat %d when deciding whether a tab is stale",
     async (advertisedTickIntervalMs) => {
-      useNodeFakeTimers();
-      const client = new GatewayBrowserClient({ url: DEFAULT_GATEWAY_URL });
+      const client = createClient();
 
-      try {
-        const ws = await startConnect(client, advertisedTickIntervalMs);
-        await vi.advanceTimersByTimeAsync(0);
+      const ws = await connect(client, advertisedTickIntervalMs);
+      await vi.advanceTimersByTimeAsync(0);
 
-        vi.setSystemTime(Date.now() + 4_294_967_293);
-        expect(ws.lastClose).toBeNull();
-        expect(client.needsWakeReconnect).toBe(false);
-        vi.setSystemTime(Date.now() + 1);
-        expect(client.needsWakeReconnect).toBe(true);
-      } finally {
-        client.stop();
-      }
+      vi.setSystemTime(Date.now() + 4_294_967_293);
+      expect(ws.lastClose).toBeNull();
+      expect(client.needsWakeReconnect).toBe(false);
+      vi.setSystemTime(Date.now() + 1);
+      expect(client.needsWakeReconnect).toBe(true);
     },
   );
 
   it("keeps a healthy heartbeat and explicitly unbounded request alive", async () => {
-    useNodeFakeTimers();
-    const client = new GatewayBrowserClient({ url: DEFAULT_GATEWAY_URL });
-    try {
-      const ws = await startConnect(client);
-      const request = client.request("wizard.next", {}, { timeoutMs: null });
-      const requestFrame = JSON.parse(ws.sent.at(-1) ?? "{}") as { id?: string };
+    const client = createClient();
+    const ws = await connect(client, 1_000);
+    const request = client.request("wizard.next", {}, { timeoutMs: null });
+    const requestFrame = JSON.parse(ws.sent.at(-1) ?? "{}") as { id?: string };
 
-      for (let seq = 1; seq <= 4; seq += 1) {
-        await vi.advanceTimersByTimeAsync(1_000);
-        ws.emitMessage({ type: "event", event: "tick", seq, payload: {} });
-      }
-
-      expect(ws.lastClose).toBeNull();
-      ws.emitMessage({ type: "res", id: requestFrame.id, ok: true, payload: { done: true } });
-      await expect(request).resolves.toEqual({ done: true });
-      client.stop();
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(ws.lastClose).toEqual({ code: undefined, reason: undefined });
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      client.stop();
+    for (let seq = 1; seq <= 4; seq += 1) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      ws.emitMessage({ type: "event", event: "tick", seq, payload: {} });
     }
+
+    expect(ws.lastClose).toBeNull();
+    ws.emitMessage({ type: "res", id: requestFrame.id, ok: true, payload: { done: true } });
+    await expect(request).resolves.toEqual({ done: true });
+    client.stop();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ws.lastClose).toEqual({ code: undefined, reason: undefined });
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

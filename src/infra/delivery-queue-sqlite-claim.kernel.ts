@@ -5,6 +5,7 @@ import {
   hasLiveDeliveryQueueClaim,
   type DeliveryQueueEntryState,
 } from "./delivery-queue-sqlite.types.js";
+import { FINAL_TEXT_RECOVERY_MAX_ATTEMPTS } from "./outbound/delivery-queue-types.js";
 import { generateSecureUuid } from "./secure-random.js";
 import { runSqliteImmediateTransactionSync } from "./sqlite-transaction.js";
 
@@ -14,6 +15,7 @@ type PlatformClaimParams = {
   requiresProducerClaim?: boolean;
   reconciledPlatformSendAttemptId?: string;
   reconciledPlatformSendStartedAt?: number;
+  allowUnknownSendReplay?: true;
 };
 
 export const PLATFORM_SEND_OWNER_LEASE_MS = 60_000;
@@ -131,15 +133,17 @@ export function claimDeliveryQueueEntryPlatformSendInDatabase(
     params,
     "claim",
     (entry, now) => {
-      const reconciledNotSent =
-        entry.recoveryState === "send_attempt_started" &&
+      const reconciledForReplay =
+        (entry.recoveryState === "send_attempt_started" ||
+          (entry.recoveryState === "unknown_after_send" &&
+            params.allowUnknownSendReplay === true)) &&
         typeof params.reconciledPlatformSendStartedAt === "number" &&
         entry.platformSendStartedAt === params.reconciledPlatformSendStartedAt &&
         typeof params.reconciledPlatformSendAttemptId === "string" &&
         entry.platformSendAttemptId === params.reconciledPlatformSendAttemptId;
       if (
         entry.recoveryState &&
-        !reconciledNotSent &&
+        !reconciledForReplay &&
         (entry.recoveryState !== "producer_claimed" ||
           typeof entry.availableAt !== "number" ||
           entry.availableAt > now)
@@ -154,6 +158,11 @@ export function claimDeliveryQueueEntryPlatformSendInDatabase(
         platformSendAttemptId: undefined,
         platformSendStartedAt: undefined,
         recoveryState: "producer_claimed",
+        // The replay of an unconfirmed final text keeps its two-attempt ceiling even after a
+        // later proven-unsent failure clears the unconfirmed state.
+        ...(reconciledForReplay && params.allowUnknownSendReplay === true
+          ? { maxRetries: Math.min(entry.maxRetries ?? Infinity, FINAL_TEXT_RECOVERY_MAX_ATTEMPTS) }
+          : {}),
       };
     },
   )

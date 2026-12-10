@@ -3,20 +3,18 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   createRootFileCopyBatchSync,
+  createRootFileOpenBatchSync,
   type RootFileCopyBatchSync,
+  type RootFileOpenBatchSync,
 } from "@openclaw/fs-safe/advanced";
 import { isPathInside } from "../infra/path-guards.js";
 import type { createPluginGenerationReceipt } from "./plugin-generation-receipt.js";
 import type { PluginRecoverySource } from "./plugin-generation-source-lookup.js";
 import type { createPluginNativeAdmission } from "./plugin-native-admission.js";
 import type { createPluginSourceCapture } from "./plugin-package-metadata-capture.js";
-import {
-  copyPluginSourceFile,
-  pluginSourceIdentityChangedOnlyByCtime,
-} from "./plugin-source-file.js";
+import { copyPluginSourceFile } from "./plugin-source-file.js";
 import {
   readPluginSourceDirectory,
-  pluginSourceInputIdentity,
   type PluginCapturedSourceFact,
 } from "./plugin-source-verification.js";
 
@@ -64,11 +62,8 @@ export function linkPluginGenerationDependency(link: string, target: string): bo
 export function createPluginSourceLinkCapture() {
   const links = new Set<string>();
   return {
-    defer(filename: string, root: string, source = filename): boolean {
-      if (
-        !fs.lstatSync(filename).isSymbolicLink() ||
-        isPathInside(root, fs.realpathSync(filename))
-      ) {
+    defer(filename: string, root: string, source: string, entry: fs.BigIntStats): boolean {
+      if (!entry.isSymbolicLink() || isPathInside(root, fs.realpathSync(filename))) {
         return false;
       }
       links.add(source);
@@ -94,6 +89,8 @@ export function createPluginGenerationFileCapture({
   receipt,
   retained,
   sourceFacts,
+  executionAliases,
+  executionSources,
   onPackageMetadata,
 }: {
   boundary: string;
@@ -103,21 +100,27 @@ export function createPluginGenerationFileCapture({
   capturedPaths: Map<string, string>;
   originalSources: Map<string, string>;
   hardlinkedSources: Set<string>;
-  sourceCapture: Pick<
-    ReturnType<typeof createPluginSourceCapture>,
-    "inputs" | "pendingInputs" | "additions"
-  >;
+  sourceCapture: Pick<ReturnType<typeof createPluginSourceCapture>, "additions">;
   sourceLinks: ReturnType<typeof createPluginSourceLinkCapture>;
   deferExternalLinks: boolean;
   nativeAdmission: ReturnType<typeof createPluginNativeAdmission>;
   receipt: ReturnType<typeof createPluginGenerationReceipt>;
   retained?: { source: PluginRecoverySource; files: ReadonlyMap<string, PluginCapturedSourceFact> };
   sourceFacts?: Map<string, PluginCapturedSourceFact>;
+  executionAliases: Map<string, string>;
+  executionSources: Map<string, string>;
   onPackageMetadata: (source: string, target: string) => void;
 }) {
-  const { inputs, pendingInputs, additions } = sourceCapture;
+  const { additions } = sourceCapture;
   const ancestors = new Set<string>();
-  const copy = (source: string, target: string, copyFile: RootFileCopyBatchSync["copyFile"]) => {
+  const copy = (
+    source: string,
+    target: string,
+    copyFile: RootFileCopyBatchSync["copyFile"],
+    openFile: RootFileOpenBatchSync["openFile"],
+    realParent?: string,
+    sourceEntry?: fs.BigIntStats,
+  ) => {
     // Metadata can precede its package body; promotion never replaces those captured bytes.
     if (capturedPaths.get(path.resolve(source)) === target) {
       return;
@@ -125,7 +128,11 @@ export function createPluginGenerationFileCapture({
     const prepared = nativeAdmission.resolvePreparedSource(source);
     const input = prepared?.path ?? source;
     const inputBoundary = prepared?.boundary ?? boundary;
-    const real = fs.realpathSync(input);
+    // Directory recursion shares child metadata and the real parent; only links need a path walk.
+    const entry =
+      !prepared && realParent ? (sourceEntry ?? fs.lstatSync(input, { bigint: true })) : undefined;
+    const ordinary = entry && !entry.isSymbolicLink();
+    const real = ordinary ? path.join(realParent!, path.basename(input)) : fs.realpathSync(input);
     const retainedNative = nativeAdmission.isRetainedReference(source, real);
     if (!isPathInside(inputBoundary, real) && !retainedNative) {
       throw new Error(
@@ -135,43 +142,8 @@ export function createPluginGenerationFileCapture({
     if (!prepared && outputRoot && isPathInside(outputRoot, real)) {
       return;
     }
-    const stat = fs.statSync(real, { bigint: true });
+    const stat = ordinary ? entry : fs.statSync(real, { bigint: true });
     const captured = capturedPaths.get(real);
-    const recordContent = (
-      contentHash: string,
-      sizeBytes = 0,
-      native = false,
-      identity = pluginSourceInputIdentity(stat),
-      admittedBoundary = inputBoundary,
-    ) => {
-      if (sourceFacts) {
-        const original = fs.realpathSync(source);
-        sourceFacts.set(path.relative(directory, target), {
-          source: path.resolve(source),
-          input: {
-            identity: pluginSourceInputIdentity(fs.statSync(original, { bigint: true })),
-            contentHash: stat.isDirectory()
-              ? readPluginSourceDirectory(original).contentHash
-              : contentHash,
-            sizeBytes,
-            directory: stat.isDirectory(),
-            boundary: isPathInside(boundary, original) ? boundary : path.dirname(original),
-          },
-        });
-      }
-      if (!captured) {
-        // Filesystem ticks can hide edits; aliases retain their first captured content facts.
-        inputs.set(real, {
-          identity,
-          contentHash,
-          sizeBytes,
-          directory: stat.isDirectory(),
-          boundary: admittedBoundary,
-          ...(native ? { native: true } : {}),
-        });
-        pendingInputs.add(real);
-      }
-    };
     capturedPaths.set(path.resolve(source), target);
     originalSources.set(target, path.resolve(source));
     // SDK companion loaders receive copied paths; those exact aliases retain this owner.
@@ -189,17 +161,15 @@ export function createPluginGenerationFileCapture({
       }
       ancestors.add(real);
       fs.mkdirSync(target, { recursive: true, mode: 0o700 });
-      const { names, contentHash } = readPluginSourceDirectory(real);
-      recordContent(contentHash);
-      for (const name of names) {
-        if (
-          !(
-            deferExternalLinks &&
-            !nativeAdmission.isRetainedReference(path.join(source, name)) &&
-            sourceLinks.defer(path.join(input, name), inputBoundary, path.join(source, name))
-          )
-        ) {
-          copy(path.join(source, name), path.join(target, name), copyFile);
+      for (const name of readPluginSourceDirectory(real)) {
+        const childSource = path.join(source, name);
+        const childInput = path.join(input, name);
+        const childEntry =
+          deferExternalLinks && !nativeAdmission.isRetainedReference(childSource)
+            ? fs.lstatSync(childInput, { bigint: true })
+            : undefined;
+        if (!childEntry || !sourceLinks.defer(childInput, inputBoundary, childSource, childEntry)) {
+          copy(childSource, path.join(target, name), copyFile, openFile, real, childEntry);
         }
       }
       ancestors.delete(real);
@@ -207,71 +177,66 @@ export function createPluginGenerationFileCapture({
       if (stat.nlink > 1n) {
         hardlinkedSources.add(target);
       }
-      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      if (!realParent) {
+        fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      }
       // Register before copying or admission can fail: known aliases must remain
       // rejected by the acquisition owner even when the first attempt is incomplete.
       additions.add(target);
       const retainedFile = retained?.files.get(path.relative(directory, target));
-      if (retainedFile && retainedFile.source !== path.resolve(source)) {
-        throw new Error("Plugin retained source layout changed during admission");
-      }
       const retainedReference = retained?.source.native?.references.has(target);
       if (retainedReference) {
         // The fork owns this validated reference; the new lease must admit its own native owner.
         fs.unlinkSync(target);
       }
       const native = nativeAdmission.materialize(real, inputBoundary, target, stat, source);
-      let copiedContent: ReturnType<typeof copyPluginSourceFile>;
-      if (native) {
-        nativeAdmission.reconcileSourceInputs(inputs);
-      } else if (retainedFile && !retainedReference) {
-        const retainedInput = retainedFile.input;
+      let copiedContent: PluginCapturedSourceFact | undefined;
+      if (!native && retainedFile && !retainedReference) {
         // The receipt verifies the private copy against these retained content facts.
-        copiedContent = {
-          contentHash: retainedInput.contentHash,
-          sizeBytes: retainedInput.sizeBytes,
-          sourceIdentity: pluginSourceInputIdentity(stat),
-        };
-      } else if (captured) {
-        // A second filename for a prefetched entry retains its first bytes and source identity.
-        copiedContent = copyPluginSourceFile(captured, directory, target, {
-          hashCopiedContent: true,
-          copyFile,
-          preserveSourceMode: true,
-        });
-      } else {
-        copiedContent = copyPluginSourceFile(real, inputBoundary, target, {
-          hashCopiedContent: true,
-          copyFile,
-        });
-        const identity = pluginSourceInputIdentity(stat);
-        if (
-          copiedContent &&
-          copiedContent.sourceIdentity !== identity &&
-          !pluginSourceIdentityChangedOnlyByCtime(identity, copiedContent.sourceIdentity)
-        ) {
-          throw new Error(
-            "Plugin source changed while preparing its reload; retry after the edit finishes.",
-          );
-        }
+        copiedContent = retainedFile;
+      } else if (!native) {
+        // A second filename for a prefetched entry retains its first bytes.
+        copiedContent = copyPluginSourceFile(
+          captured ?? real,
+          captured ? directory : inputBoundary,
+          target,
+          {
+            hashCopiedContent: true,
+            copyFile,
+            openFile,
+            ...(captured ? { preserveSourceMode: true } : {}),
+          },
+        );
       }
-      receipt.file({
-        target: native?.path ?? target,
-        boundary: native?.boundary ?? directory,
-        sizeBytes: Number(stat.size),
-        native: native !== undefined,
-        prepared: native?.content ?? copiedContent,
-        onContent: (content) => {
-          native?.record(content);
-          recordContent(
-            content.contentHash,
-            content.sizeBytes,
-            native !== undefined,
-            native?.sourceIdentity ?? (captured ? undefined : copiedContent?.sourceIdentity),
-            native?.sourceBoundary ?? inputBoundary,
-          );
+      const relative = path.relative(directory, target);
+      const compiledSource = /\.(?:[cm]?tsx?|jsx)$/u.test(target) && !/\.d\.[cm]?ts$/u.test(target);
+      receipt.file(
+        {
+          target: native?.path ?? target,
+          boundary: native?.boundary ?? directory,
+          sizeBytes: Number(stat.size),
+          native: native !== undefined,
+          onSource:
+            compiledSource && !executionSources.has(relative)
+              ? (sourceText) => executionSources.set(relative, sourceText)
+              : undefined,
+          prepared: native?.content ?? copiedContent,
+          onContent: (content) => {
+            native?.record(content);
+            sourceFacts?.set(path.relative(directory, target), content);
+          },
         },
-      });
+        openFile,
+      );
+      if (compiledSource && !executionAliases.has(relative)) {
+        // Node's ESM-to-CJS bridge requires an existing .js execution path.
+        // Publish it with admitted bytes; load hooks own the compiled contents.
+        const alias = path.join(".compiled", relative + ".js");
+        const output = path.join(directory, alias);
+        fs.mkdirSync(path.dirname(output), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(output, "", { flag: "wx", mode: 0o600 });
+        executionAliases.set(relative, alias);
+      }
       if (path.basename(target) === "package.json") {
         onPackageMetadata(source, target);
       }
@@ -281,6 +246,8 @@ export function createPluginGenerationFileCapture({
   };
   return (source: string, target: string) => {
     using batch = createRootFileCopyBatchSync();
-    return copy(source, target, batch.copyFile.bind(batch));
+    // Retained roots never outlive this synchronous capture or reach tree retirement.
+    using opened = createRootFileOpenBatchSync();
+    return copy(source, target, batch.copyFile.bind(batch), opened.openFile.bind(opened));
   };
 }
