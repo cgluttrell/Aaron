@@ -59,7 +59,7 @@ function compatRecord(
 }
 
 const DIRECT_UPGRADE_REMOVAL_BLOCKER =
-  "Removal blocker: direct upgrades from 2026.6.33–6.35 and 2026.7.33–7.35 are supported, and those releases accept this input without running this migration. Removable once the update contract routes those releases through a bridge release.";
+  "Removal blocker: direct upgrades from 2026.6.33–6.35 and 2026.7.33–7.35 are supported (docs/install/updating.md:1224), and those releases accept this input without running this migration. Removable once the update contract routes those releases through a bridge release.";
 
 function julyDeprecatedCompatRecord(
   code: string,
@@ -230,8 +230,7 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
   julyDeprecatedCompatRecord("doctor-phase1-channel-noops-aliases", {
     owner: "channel",
     introduced: "2026-07-18",
-    source:
-      "Telegram topics; Slack DM reply mode; WhatsApp exposeErrorText; Google Chat reactions; thread binding spawn aliases",
+    source: "Slack DM reply mode; Google Chat reactions; thread binding spawn aliases",
     migration: "src/commands/doctor/shared/legacy-config-migrations.channels.ts",
     replacement: "canonical channel settings or removal",
     docsPath: "/channels/channel-routing",

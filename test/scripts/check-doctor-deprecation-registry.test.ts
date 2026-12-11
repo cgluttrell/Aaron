@@ -6,7 +6,7 @@ import {
 import type * as DeprecationCompat from "../../src/commands/doctor/shared/deprecation-compat.js";
 import { createCapturedIo } from "../helpers/captured-io.js";
 
-// The live registry may hold no deprecated records; test output with a fixed inventory.
+// The live registry may hold no deprecated records; exercise guard output with a fixed inventory.
 const { deadlineRecord } = vi.hoisted(() => ({
   deadlineRecord: {
     code: "doctor-test-deadline",
