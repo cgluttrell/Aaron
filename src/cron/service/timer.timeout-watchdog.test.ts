@@ -554,3 +554,40 @@ it("re-arms the pre-execution watchdog when a fallback runner returns to setup (
   expect(sendCronFailureAlert).toHaveBeenCalledOnce();
   expect(sendCronFailureAlert.mock.calls[0]?.[0].payload.text).toContain("Cause: timeout");
 });
+
+// Stable's T6130 capped a main-session cron run that waited on a queued heartbeat
+// wake while its agent was busy. 11.6 has no such wait: an idle-only run on a busy
+// agent is deferred before any session work starts (T6318). Guard against the wait
+// growing back: the run settles without timer time passing and holds no slot.
+it("defers an idle-only main-session run on a busy agent at once, holding no slot (T6318)", async () => {
+  const job = sessionEventJob("busy-agent-session-event", { idleOnly: true });
+  const runSessionEvent = vi.fn<NonNullable<CronServiceDeps["runSessionEvent"]>>(async () => ({
+    status: "ok",
+  }));
+  const isExecutionIdle = vi.fn<NonNullable<CronServiceDeps["isExecutionIdle"]>>(() => false);
+  const { state, jobState } = await fixture(job, {
+    defaultAgentId: "main",
+    runSessionEvent,
+    isExecutionIdle,
+  });
+  const trackedBefore = getSuspensionVisibleCronTaskRunCount();
+  let settled = false;
+  const timer = onTimer(state).finally(() => {
+    settled = true;
+  });
+  try {
+    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 2_000 });
+    expect(isExecutionIdle).toHaveBeenCalled();
+    expect(runSessionEvent).not.toHaveBeenCalled();
+    expect(jobState().runningAtMs).toBeUndefined();
+    expect(getSuspensionVisibleCronTaskRunCount()).toBe(trackedBefore);
+  } finally {
+    stop(state);
+    // drain() expects a global count of zero; earlier tests in this file may
+    // leave tracked runs, so this test only requires that it added none. A run
+    // stuck on a busy agent never settles; do not wait on it after the failure.
+    if (settled) {
+      await timer;
+    }
+  }
+});
