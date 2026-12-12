@@ -49,10 +49,8 @@ const run = {
   repository: { id: 1 },
   status: "completed",
 };
-const jobs = {
-  total_count: 1,
-  jobs: [{ id: 258, name: "openclaw/ci-gate", status: "completed", conclusion: "success" }],
-};
+const gateJob = { id: 258, name: "openclaw/ci-gate", status: "completed", conclusion: "success" };
+const jobs = { total_count: 1, jobs: [gateJob] };
 const rolePath = "GET /repos/openclaw/openclaw/collaborators/maintainer/permission";
 const statusPath = `POST /repos/openclaw/openclaw/statuses/${head}`;
 const runsPath = `GET ${actions}/workflows/ci.yml/runs`;
@@ -178,7 +176,7 @@ function evaluate(routes: Record<string, unknown> = {}, mode = "enforce", deadli
 describe("combined security review entry point", () => {
   const shard = { name: "test shard", status: "completed", conclusion: "success" };
   const shardJobs = Array.from({ length: 205 }, (_, index) => ({ ...shard, id: index + 1 }));
-  const allJobs = [...shardJobs, jobs.jobs[0]];
+  const allJobs = [...shardJobs, gateJob];
   const pageKey = (page: number) => `${jobsPath}?per_page=30&page=${page}`;
   const jobPages = Object.fromEntries(
     Array.from({ length: 7 }, (_, index) => [
