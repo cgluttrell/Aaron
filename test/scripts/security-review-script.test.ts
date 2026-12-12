@@ -296,9 +296,7 @@ describe("combined security review entry point", () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("recovery budget exhausted");
     expect(result.combined.at(-1)).toBe("failure");
-    const last = result.requests
-      .filter((entry) => entry.body?.context === "openclaw/ci-gate")
-      .at(-1);
+    const last = result.requests.findLast((entry) => entry.body?.context === "openclaw/ci-gate");
     expect(last?.body?.description).toContain("Security review incomplete: GitHub read timed out");
     expect(last?.body?.description?.length).toBeLessThanOrEqual(140);
   });
@@ -341,9 +339,7 @@ describe("combined security review entry point", () => {
     expect(result.combined).not.toContain("success");
     expect(result.stderr).toMatch(error);
     expect(pagesRead(result)).toEqual(["?per_page=30&page=1", "?per_page=30&page=2"]);
-    const last = result.requests
-      .filter((entry) => entry.body?.context === "openclaw/ci-gate")
-      .at(-1);
+    const last = result.requests.findLast((entry) => entry.body?.context === "openclaw/ci-gate");
     expect(last?.body?.description).toBe(
       "PR #7: CI or security review failed; see workflow details",
     );
