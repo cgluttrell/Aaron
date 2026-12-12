@@ -59,6 +59,11 @@ export class GitHubDiffDataError extends Error {}
 
 export class GitHubReadTimeoutError extends Error {}
 
+/**
+ * One job from GitHub's "list jobs for a workflow run attempt" response, as the security review reads it.
+ * @typedef {{ id: number, name?: string, status?: string, conclusion?: string | null }} CiJob
+ */
+
 export async function withSecurityReviewRecovery(evaluate, { checkCurrent } = {}) {
   const recorded = process.env[recoveryDeadlineEnv];
   const deadline = recorded === undefined ? Date.now() + securityReviewBudgetMs : Number(recorded);
@@ -495,7 +500,13 @@ export function createGitHubApi(token, options = {}) {
   };
   return {
     request,
+    /**
+     * Every job of one CI run attempt, read page by page; throws unless the list is complete.
+     * @param {string} path
+     * @returns {Promise<CiJob[]>}
+     */
     paginateJobs: async (path) => {
+      /** @type {CiJob[]} */
       const jobs = [];
       const seenIds = new Set();
       let totalCount;

@@ -271,11 +271,15 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           currentReview,
           "failure",
           "Security review incomplete: GitHub read timed out; re-run this check",
-        ).catch((publicationError) => {
-          console.error(
-            publicationError instanceof Error ? publicationError.message : String(publicationError),
-          );
-        });
+        ).catch(
+          /** @param {unknown} publicationError */ (publicationError) => {
+            console.error(
+              publicationError instanceof Error
+                ? publicationError.message
+                : String(publicationError),
+            );
+          },
+        );
       }
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;
