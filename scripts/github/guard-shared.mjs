@@ -499,14 +499,26 @@ export function createGitHubApi(token, options = {}) {
       const jobs = [];
       const seenIds = new Set();
       let totalCount;
-      for (let page = 1; page <= 100; page += 1) {
+      // Keep the former 100 x 100-job capacity when reducing page size.
+      for (let page = 1; page <= Math.ceil(10_000 / 30); page += 1) {
         // Each request owns its own timeout, including retries and body reading.
-        const result = await request(`${path}?per_page=100&page=${page}`);
+        const pagePath = `${path}?per_page=30&page=${page}`;
+        let result;
+        try {
+          result = await request(pagePath);
+        } catch (error) {
+          if (!(error instanceof GitHubReadTimeoutError)) {
+            throw error;
+          }
+          // Retry this page once; a repeated timeout returns to the outer
+          // recovery budget without discarding pages already read.
+          result = await request(pagePath);
+        }
         if (
           !Array.isArray(result?.jobs) ||
           !Number.isSafeInteger(result.total_count) ||
           result.total_count < 0 ||
-          result.jobs.length > 100 ||
+          result.jobs.length > 30 ||
           (totalCount !== undefined && result.total_count !== totalCount)
         ) {
           throw new Error("CI returned an invalid job list.");
@@ -525,7 +537,7 @@ export function createGitHubApi(token, options = {}) {
         if (seenIds.size === totalCount) {
           return jobs;
         }
-        if (seenIds.size > totalCount || result.jobs.length < 100) {
+        if (seenIds.size > totalCount || result.jobs.length < 30) {
           throw new Error("CI did not return the complete job list.");
         }
       }

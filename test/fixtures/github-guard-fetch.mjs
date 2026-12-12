@@ -11,7 +11,10 @@ globalThis.fetch = async (url, options = {}) => {
   const parsed = new URL(url);
   const method = options.method ?? "GET";
   const body = options.body ? JSON.parse(options.body) : undefined;
-  appendFileSync(fixture.logPath, `${JSON.stringify({ method, path: parsed.pathname, body })}\n`);
+  appendFileSync(
+    fixture.logPath,
+    `${JSON.stringify({ method, path: parsed.pathname, ...(/\/jobs$/u.test(parsed.pathname) ? { query: parsed.search } : {}), body })}\n`,
+  );
   const statusCommit = /^\/repos\/[^/]+\/[^/]+\/statuses\/([a-f0-9]{40})$/u.exec(parsed.pathname);
   const recordStatus = () => {
     if (method === "POST" && statusCommit) {
