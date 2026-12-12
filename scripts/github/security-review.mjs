@@ -257,10 +257,25 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       }
     },
   }).catch(
-    /** @param {unknown} error */ (error) => {
+    /** @param {unknown} error */ async (error) => {
       if (error instanceof ObsoleteReviewError) {
         console.log(error.message);
         return;
+      }
+      if (
+        error.cause instanceof GitHubReadTimeoutError &&
+        error.message.startsWith("GitHub API recovery budget exhausted") &&
+        currentReview
+      ) {
+        await publishGuardStatus(
+          currentReview,
+          "failure",
+          "Security review incomplete: GitHub read timed out; re-run this check",
+        ).catch((publicationError) => {
+          console.error(
+            publicationError instanceof Error ? publicationError.message : String(publicationError),
+          );
+        });
       }
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;

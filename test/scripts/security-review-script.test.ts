@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createGitHubApi } from "../../scripts/github/guard-shared.mjs";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
@@ -126,7 +127,8 @@ function evaluate(routes: Record<string, unknown> = {}, mode = "enforce", deadli
     [
       "--import",
       path.resolve("test/fixtures/github-guard-fetch.mjs"),
-      path.resolve("scripts/github/security-review.mjs"),
+      process.env.OPENCLAW_SECURITY_REVIEW_TEST_SCRIPT ??
+        path.resolve("scripts/github/security-review.mjs"),
     ],
     {
       encoding: "utf8",
@@ -157,7 +159,8 @@ function evaluate(routes: Record<string, unknown> = {}, mode = "enforce", deadli
           method: string;
           delay?: number;
           path: string;
-          body?: { context?: string; state?: string; body?: string };
+          query?: string;
+          body?: { context?: string; state?: string; body?: string; description?: string };
         },
     );
   return {
@@ -174,113 +177,189 @@ function evaluate(routes: Record<string, unknown> = {}, mode = "enforce", deadli
 
 describe("combined security review entry point", () => {
   const shard = { name: "test shard", status: "completed", conclusion: "success" };
-  const jobPages = {
-    [`${jobsPath}?per_page=100&page=1`]: {
-      total_count: 258,
-      jobs: Array.from({ length: 100 }, (_, index) => ({ ...shard, id: index + 1 })),
-    },
-    [`${jobsPath}?per_page=100&page=2`]: {
-      total_count: 258,
-      jobs: Array.from({ length: 100 }, (_, index) => ({ ...shard, id: index + 101 })),
-    },
-    [`${jobsPath}?per_page=100&page=3`]: {
-      total_count: 258,
-      jobs: [
-        ...Array.from({ length: 57 }, (_, index) => ({ ...shard, id: index + 201 })),
-        jobs.jobs[0],
-      ],
-    },
-  };
+  const shardJobs = Array.from({ length: 205 }, (_, index) => ({ ...shard, id: index + 1 }));
+  const allJobs = [...shardJobs, jobs.jobs[0]];
+  const pageKey = (page: number) => `${jobsPath}?per_page=30&page=${page}`;
+  const jobPages = Object.fromEntries(
+    Array.from({ length: 7 }, (_, index) => [
+      pageKey(index + 1),
+      { total_count: 206, jobs: allJobs.slice(index * 30, (index + 1) * 30) },
+    ]),
+  );
+  const pagesRead = (result: ReturnType<typeof evaluate>) =>
+    result.requests
+      .filter((entry) => `${entry.method} ${entry.path}` === jobsPath)
+      .map((entry) => entry.query);
 
-  it("reads all 258 jobs over three bounded pages before accepting the CI gate", () => {
+  it("returns every job exactly once and in order from a 206-job API", async () => {
+    const requested: string[] = [];
+    const api = createGitHubApi("fixture-token", {
+      fetchImpl: async (url: string) => {
+        const parsed = new URL(url);
+        requested.push(parsed.search);
+        const page = Number(parsed.searchParams.get("page"));
+        return new Response(
+          JSON.stringify({ total_count: 206, jobs: allJobs.slice((page - 1) * 30, page * 30) }),
+        );
+      },
+    });
+    const result = await api.paginateJobs("/synthetic/jobs");
+    expect(result.map((job) => job.id)).toEqual(allJobs.map((job) => job.id));
+    expect(requested).toEqual(
+      Array.from({ length: 7 }, (_, index) => `?per_page=30&page=${index + 1}`),
+    );
+  });
+
+  it("reads all 206 jobs in seven ordered 30-job pages", () => {
+    const result = evaluate({ [jobsPath]: jobPages[pageKey(1)], ...jobPages });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.combined.at(-1)).toBe("success");
+    expect(pagesRead(result)).toEqual(
+      Array.from({ length: 7 }, (_, index) => `?per_page=30&page=${index + 1}`),
+    );
+  });
+
+  it("finishes when 100-job pages stall but 30-job pages answer", () => {
     const result = evaluate({
-      [jobsPath]: jobPages[`${jobsPath}?per_page=100&page=1`],
+      [jobsPath]: { requestTimeout: "fetch" },
+      [`${jobsPath}?per_page=100&page=1`]: { requestTimeout: "fetch" },
       ...jobPages,
     });
     expect(result.status, result.stderr).toBe(0);
     expect(result.combined.at(-1)).toBe("success");
-    expect(
-      result.requests.filter((entry) => `${entry.method} ${entry.path}` === jobsPath),
-    ).toHaveLength(3);
+    expect(pagesRead(result)).toEqual(
+      Array.from({ length: 7 }, (_, index) => `?per_page=30&page=${index + 1}`),
+    );
   });
 
-  it("rejects a 100/100/58 response when the middle page repeats page 1 job IDs", () => {
-    const result = evaluate({
-      [jobsPath]: jobPages[`${jobsPath}?per_page=100&page=1`],
-      ...jobPages,
-      [`${jobsPath}?per_page=100&page=2`]: {
-        total_count: 258,
-        jobs: jobPages[`${jobsPath}?per_page=100&page=1`].jobs,
-      },
-    });
-    expect(result.combined).not.toContain("success");
-    expect(result.status).toBe(1);
-    expect(result.stderr).toMatch(/complete job list/iu);
-  });
+  it.each(
+    [1, 30, 31, 100, 206].flatMap((count) =>
+      ["first", "middle", "last"].flatMap((position) =>
+        ["success", "failure"].map((conclusion) => ({ count, position, conclusion })),
+      ),
+    ),
+  )(
+    "keeps the stable gate verdict for $count jobs, $position page, $conclusion",
+    ({ count, position, conclusion }) => {
+      const pageCount = Math.ceil(count / 30);
+      const gatePage =
+        position === "first" ? 1 : position === "last" ? pageCount : Math.ceil(pageCount / 2);
+      const gateIndex = Math.min(count - 1, (gatePage - 1) * 30);
+      const listed = Array.from({ length: count }, (_, index) =>
+        index === gateIndex ? { ...jobs.jobs[0], conclusion } : { ...shard, id: index + 1 },
+      );
+      const routes = Object.fromEntries(
+        Array.from({ length: pageCount }, (_, index) => [
+          pageKey(index + 1),
+          { total_count: count, jobs: listed.slice(index * 30, (index + 1) * 30) },
+        ]),
+      );
+      const stableRoutes = Object.fromEntries(
+        Array.from({ length: Math.ceil(count / 100) }, (_, index) => [
+          `${jobsPath}?per_page=100&page=${index + 1}`,
+          { total_count: count, jobs: listed.slice(index * 100, (index + 1) * 100) },
+        ]),
+      );
+      const result = evaluate({ [jobsPath]: routes[pageKey(1)], ...routes, ...stableRoutes });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.combined.at(-1)).toBe(conclusion);
+    },
+  );
 
-  it("rejects a missing last page even when the CI gate appears on an earlier page", () => {
+  it("retries only timed-out page 3 once, retaining earlier pages", () => {
     const result = evaluate({
-      [jobsPath]: jobPages[`${jobsPath}?per_page=100&page=1`],
+      [jobsPath]: jobPages[pageKey(1)],
       ...jobPages,
-      [`${jobsPath}?per_page=100&page=1`]: {
-        total_count: 258,
-        jobs: [...jobPages[`${jobsPath}?per_page=100&page=1`].jobs.slice(0, 99), jobs.jobs[0]],
-      },
-      [`${jobsPath}?per_page=100&page=3`]: { total_count: 258, jobs: [] },
-    });
-    expect(result.combined).not.toContain("success");
-    expect(result.status).toBe(1);
-    expect(result.stderr).toMatch(/complete job list/iu);
-  });
-
-  it("restarts the full review after one job page times out, then reads all pages", () => {
-    const result = evaluate({
-      [jobsPath]: jobPages[`${jobsPath}?per_page=100&page=1`],
-      ...jobPages,
-      [`${jobsPath}?per_page=100&page=2`]: {
-        responses: [{ requestTimeout: "fetch" }, jobPages[`${jobsPath}?per_page=100&page=2`]],
-      },
+      [pageKey(3)]: { responses: [{ requestTimeout: "fetch" }, jobPages[pageKey(3)]] },
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.waits).toEqual([1_000]);
     expect(result.combined.at(-1)).toBe("success");
-    expect(
-      result.requests.filter((entry) => `${entry.method} ${entry.path}` === jobsPath),
-    ).toHaveLength(5);
+    expect(result.waits).toEqual([]);
+    expect(pagesRead(result)).toEqual([
+      "?per_page=30&page=1",
+      "?per_page=30&page=2",
+      "?per_page=30&page=3",
+      "?per_page=30&page=3",
+      "?per_page=30&page=4",
+      "?per_page=30&page=5",
+      "?per_page=30&page=6",
+      "?per_page=30&page=7",
+    ]);
   });
 
-  it("does not mask a failed CI gate on the last page", () => {
-    const failedGate = { ...jobs.jobs[0], conclusion: "failure" };
+  it("fails closed with an incomplete-read status when a page always times out", () => {
     const result = evaluate({
-      [jobsPath]: jobPages[`${jobsPath}?per_page=100&page=1`],
+      [jobsPath]: jobPages[pageKey(1)],
       ...jobPages,
-      [`${jobsPath}?per_page=100&page=3`]: {
-        total_count: 258,
-        jobs: [
-          ...Array.from({ length: 57 }, (_, index) => ({ ...shard, id: index + 201 })),
-          failedGate,
-        ],
+      [pageKey(3)]: { requestTimeout: "fetch" },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("recovery budget exhausted");
+    expect(result.combined.at(-1)).toBe("failure");
+    const last = result.requests
+      .filter((entry) => entry.body?.context === "openclaw/ci-gate")
+      .at(-1);
+    expect(last?.body?.description).toContain("Security review incomplete: GitHub read timed out");
+    expect(last?.body?.description?.length).toBeLessThanOrEqual(140);
+  });
+
+  it.each([
+    {
+      name: "changed total",
+      page: { total_count: 207, jobs: allJobs.slice(30, 60) },
+      error: /invalid job list/iu,
+    },
+    {
+      name: "duplicate id",
+      page: { total_count: 206, jobs: allJobs.slice(0, 30) },
+      error: /complete job list/iu,
+    },
+    {
+      name: "short page",
+      page: { total_count: 206, jobs: allJobs.slice(30, 59) },
+      error: /complete job list/iu,
+    },
+    {
+      name: "more than total",
+      page: { total_count: 59, jobs: allJobs.slice(30, 60) },
+      first: { total_count: 59, jobs: allJobs.slice(0, 30) },
+      error: /complete job list/iu,
+    },
+    {
+      name: "oversized page",
+      page: { total_count: 206, jobs: allJobs.slice(30, 61) },
+      error: /invalid job list/iu,
+    },
+  ])("refuses incomplete CI jobs: $name", ({ page, first, error }) => {
+    const result = evaluate({
+      [jobsPath]: first ?? jobPages[pageKey(1)],
+      ...jobPages,
+      [pageKey(1)]: first ?? jobPages[pageKey(1)],
+      [pageKey(2)]: page,
+    });
+    expect(result.status).toBe(1);
+    expect(result.combined).not.toContain("success");
+    expect(result.stderr).toMatch(error);
+    expect(pagesRead(result)).toEqual(["?per_page=30&page=1", "?per_page=30&page=2"]);
+    const last = result.requests
+      .filter((entry) => entry.body?.context === "openclaw/ci-gate")
+      .at(-1);
+    expect(last?.body?.description).toBe(
+      "PR #7: CI or security review failed; see workflow details",
+    );
+  });
+
+  it("keeps a failed gate on the last page failed", () => {
+    const result = evaluate({
+      [jobsPath]: jobPages[pageKey(1)],
+      ...jobPages,
+      [pageKey(7)]: {
+        total_count: 206,
+        jobs: [...allJobs.slice(180, 205), { ...jobs.jobs[0], conclusion: "failure" }],
       },
     });
     expect(result.status, result.stderr).toBe(0);
     expect(result.combined.at(-1)).toBe("failure");
-  });
-
-  it.each([
-    { name: "short middle page", secondPage: { total_count: 258, jobs: [{ ...shard, id: 101 }] } },
-    {
-      name: "changing total count",
-      secondPage: { total_count: 200, jobs: Array.from({ length: 100 }, () => shard) },
-    },
-  ])("does not accept an incomplete CI job list: $name", ({ secondPage }) => {
-    const result = evaluate({
-      [jobsPath]: jobPages[`${jobsPath}?per_page=100&page=1`],
-      ...jobPages,
-      [`${jobsPath}?per_page=100&page=2`]: secondPage,
-    });
-    expect(result.status).toBe(1);
-    expect(result.combined).not.toContain("success");
-    expect(result.stderr).toMatch(/(?:complete|invalid) job list/iu);
   });
 
   it.each([
@@ -328,7 +407,7 @@ describe("combined security review entry point", () => {
     expect(result.stdout).toContain("awaiting maintainer approval");
   });
 
-  it("rereads author authority after a read deadline instead of retaining approval", () => {
+  it("rereads author authority after a job-page deadline without restarting evaluation", () => {
     const result = evaluate({
       [jobsPath]: { responses: [{ requestTimeout: "fetch" }, jobs] },
       [rolePath]: {
@@ -338,12 +417,13 @@ describe("combined security review entry point", () => {
       },
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.waits).toEqual([1_000]);
-    const afterWait = result.requests.slice(
-      result.requests.findIndex((entry) => entry.method === "WAIT") + 1,
-    );
-    expect(afterWait[0]).toMatchObject({ method: "GET", path: pullPath });
-    expect(afterWait.some((entry) => entry.body?.state === "success")).toBe(false);
+    expect(result.waits).toEqual([]);
+    expect(
+      result.requests.filter((entry) => `${entry.method} ${entry.path}` === jobsPath),
+    ).toHaveLength(2);
+    expect(
+      result.requests.filter((entry) => `${entry.method} ${entry.path}` === rolePath).length,
+    ).toBeGreaterThan(1);
     expect(result.combined.at(-1)).toBe("failure");
   });
 
@@ -1446,15 +1526,15 @@ describe("combined security review entry point", () => {
         [jobsPath]: {
           responses: [
             {
-              total_count: 101,
-              jobs: Array.from({ length: 100 }, (_, index) => ({
+              total_count: 31,
+              jobs: Array.from({ length: 30 }, (_, index) => ({
                 id: index + 1,
                 name: "test shard",
                 status: "completed",
                 conclusion: "success",
               })),
             },
-            { ...jobs, total_count: 101, jobs: [{ ...jobs.jobs[0], id: 101 }] },
+            { ...jobs, total_count: 31, jobs: [{ ...jobs.jobs[0], id: 31 }] },
           ],
         },
       },
