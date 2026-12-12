@@ -36,6 +36,7 @@ export async function persistUpdatedJob(params: {
   commitGuard?: () => void;
   agentId?: string;
   preconditionJob?: CronJob;
+  onSettled?: (outcome: "committed" | "not-committed" | "unknown") => void;
 }) {
   const { state, snapshot, previousJob, nextJob } = params;
   if (!snapshot.store) {
@@ -93,6 +94,7 @@ export async function persistUpdatedJob(params: {
     previous: snapshot.store,
     next: nextStore,
     method: params.mutationMethod,
+    onSettled: params.onSettled,
     assertCurrent: () => {
       params.commitGuard?.();
       params.ownerMutation?.assertCurrent();
