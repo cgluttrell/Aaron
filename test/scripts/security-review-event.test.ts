@@ -173,7 +173,7 @@ function reconcileStatuses(statuses: unknown[]) {
 describe("automatic security review event resolution", () => {
   it("automatically resolves the current PR after a rate-limited lookup", () => {
     const result = evaluate({
-      eventName: "pull_request_target",
+      eventName: "pull_request",
       event: { action: "opened", pull_request: { number: 42 } },
       responses: {
         [`${prefix}/pulls/42`]: [
@@ -197,7 +197,7 @@ describe("automatic security review event resolution", () => {
   it("resolves the fresh head after a failed pending status before scheduling review", () => {
     const nextHead = "b".repeat(40);
     const result = evaluate({
-      eventName: "pull_request_target",
+      eventName: "pull_request",
       event: { action: "opened", pull_request: { number: 42 } },
       responses: {
         [`${prefix}/pulls/42`]: [
@@ -221,7 +221,7 @@ describe("automatic security review event resolution", () => {
     );
   });
 
-  it.each(["pull_request_target", "issue_comment"])(
+  it.each(["pull_request", "issue_comment"])(
     "resolves %s through current PR metadata",
     (eventName) => {
       const result = evaluate({
@@ -262,7 +262,7 @@ describe("automatic security review event resolution", () => {
 
   it("does not schedule a review job when its initial pending status cannot be recorded", () => {
     const result = evaluate({
-      eventName: "pull_request_target",
+      eventName: "pull_request",
       event: { action: "opened", pull_request: { number: 42 } },
       responses: {
         [`${prefix}/statuses/${head}`]: { status: 403, body: { message: "Forbidden" } },
@@ -279,7 +279,7 @@ describe("automatic security review event resolution", () => {
     { action: "edited", changedPull: { base: { ref: "release/1", repo: repository } } },
   ])("refreshes the remaining PR after a duplicate is $action", ({ action, changedPull }) => {
     const result = evaluate({
-      eventName: "pull_request_target",
+      eventName: "pull_request",
       event: { action, pull_request: { number: 42 } },
       pullRequest: changedPull,
       responses: {
@@ -301,7 +301,7 @@ describe("automatic security review event resolution", () => {
   it("refreshes both the changed PR and PRs remaining on its previous head after a push", () => {
     const nextHead = "b".repeat(40);
     const result = evaluate({
-      eventName: "pull_request_target",
+      eventName: "pull_request",
       event: { action: "synchronize", before: head, pull_request: { number: 42 } },
       pullRequest: { head: { ...pullRequest.head, sha: nextHead } },
       responses: {
@@ -353,7 +353,7 @@ describe("automatic security review event resolution", () => {
 
   it("does not use forged or unrelated status descriptions as recorded PR identities", () => {
     const result = evaluate({
-      eventName: "pull_request_target",
+      eventName: "pull_request",
       event: { action: "closed", pull_request: { number: 42 } },
       pullRequest: { state: "closed" },
       responses: {
@@ -373,7 +373,7 @@ describe("automatic security review event resolution", () => {
     {
       name: "recorded PR identities",
       options: {
-        eventName: "pull_request_target",
+        eventName: "pull_request",
         event: { action: "closed", pull_request: { number: 42 } },
         pullRequest: { state: "closed" },
       },

@@ -246,7 +246,7 @@ async function resolvePullRequests(api, event, eventName, repository) {
     throw new Error("Security review event does not identify the expected repository.");
   }
   const prefix = `/repos/${repository}`;
-  if (eventName === "pull_request_target" || eventName === "issue_comment") {
+  if (eventName === "pull_request" || eventName === "issue_comment") {
     if (
       eventName === "issue_comment" &&
       (!event.issue?.pull_request ||
@@ -259,8 +259,7 @@ async function resolvePullRequests(api, event, eventName, repository) {
     ) {
       return { selected: [], truncated: false };
     }
-    const number =
-      eventName === "pull_request_target" ? event.pull_request?.number : event.issue?.number;
+    const number = eventName === "pull_request" ? event.pull_request?.number : event.issue?.number;
     if (!positiveInteger(number)) {
       throw new Error("Security review event has no valid pull request number.");
     }
@@ -271,7 +270,7 @@ async function resolvePullRequests(api, event, eventName, repository) {
         : [],
     );
     if (
-      eventName === "pull_request_target" &&
+      eventName === "pull_request" &&
       ["closed", "synchronize", "edited"].includes(event.action)
     ) {
       const heads = new Set([pullRequest.head?.sha]);

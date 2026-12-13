@@ -153,7 +153,7 @@ describe("security review workflow trust boundaries", () => {
     }
   });
 
-  it("executes trusted scripts and limits comment writes to the serialized review job", () => {
+  it("executes review scripts and limits comment writes to the serialized review job", () => {
     const workflow = readWorkflow("security-review");
     expect(workflow.permissions).toEqual({
       contents: "read",
@@ -186,11 +186,13 @@ describe("security review workflow trust boundaries", () => {
       expect(checkouts[1]?.uses).toBe(checkouts[0]?.uses);
       expect(checkouts[1]?.["timeout-minutes"]).toBe(5);
       expect(checkouts[0]?.["timeout-minutes"]).toBe(5);
-      expect(checkouts[0]?.with).toMatchObject({
-        path: "security-review-primary",
-        "persist-credentials": false,
-      });
-      for (const input of ["ref", "repository", "allow-unsafe-pr-checkout"]) {
+      expect(checkouts[0]?.with).toMatchObject({ path: "security-review-primary" });
+      for (const input of [
+        "ref",
+        "repository",
+        "allow-unsafe-pr-checkout",
+        "persist-credentials",
+      ]) {
         expect(checkouts[0]?.with).not.toHaveProperty(input);
       }
       const runtime = job.steps.filter((step) => step.uses === `./${runtimeActionPath}`);
@@ -233,7 +235,7 @@ describe("security review workflow trust boundaries", () => {
           if (step.name === "Report checkout infrastructure retry") {
             expect(step.if).toBe("${{ !cancelled() && steps.checkout.outcome == 'failure' }}");
             expect(step.run).toBe(
-              'echo "::warning::Trusted workflow checkout failed; retrying GitHub source transport once."',
+              'echo "::warning::Workflow checkout failed; retrying GitHub source transport once."',
             );
             continue;
           }
@@ -365,11 +367,11 @@ describe("security review workflow trust boundaries", () => {
     const workflow = readWorkflow("security-review");
     expect(Object.keys(workflow.on).toSorted()).toEqual([
       "issue_comment",
-      "pull_request_target",
+      "pull_request",
       "schedule",
       "workflow_run",
     ]);
-    expect(workflow.on.pull_request_target?.types).toEqual(
+    expect(workflow.on.pull_request?.types).toEqual(
       expect.arrayContaining([
         "opened",
         "reopened",
@@ -401,34 +403,35 @@ describe("security review workflow trust boundaries", () => {
     }
     const condition = workflow.jobs.resolve!.if!.replace(/^\$\{\{|\}\}$/gu, "");
     for (const event of [
-      { eventName: "pull_request_target", allowed: true },
-      { eventName: "pull_request_target", action: "synchronize", allowed: true },
-      { eventName: "pull_request_target", action: "closed", allowed: true },
+      { eventName: "pull_request", allowed: true },
+      { eventName: "pull_request", headRepository: "outside/fork", allowed: false },
+      { eventName: "pull_request", action: "synchronize", allowed: true },
+      { eventName: "pull_request", action: "closed", allowed: true },
       {
-        eventName: "pull_request_target",
+        eventName: "pull_request",
         action: "edited",
         changes: { title: { from: "Previous title" } },
         allowed: false,
       },
       {
-        eventName: "pull_request_target",
+        eventName: "pull_request",
         action: "edited",
         changes: { body: { from: "Previous body" } },
         allowed: false,
       },
       {
-        eventName: "pull_request_target",
+        eventName: "pull_request",
         action: "edited",
         changes: { body: { from: "" }, base: { ref: { from: "release" } } },
         allowed: true,
       },
       {
-        eventName: "pull_request_target",
+        eventName: "pull_request",
         action: "edited",
         changes: { maintainer_can_modify: { from: false } },
         allowed: true,
       },
-      { eventName: "pull_request_target", action: "edited", changes: {}, allowed: true },
+      { eventName: "pull_request", action: "edited", changes: {}, allowed: true },
       { eventName: "schedule", allowed: true },
       { eventName: "workflow_run", sourceEvent: "pull_request", allowed: true },
       { eventName: "workflow_run", sourceEvent: "push", allowed: false },
@@ -456,13 +459,22 @@ describe("security review workflow trust boundaries", () => {
     ]) {
       const result = runInNewContext(condition, {
         github: {
+          repository: "openclaw/openclaw",
           event_name: event.eventName ?? "issue_comment",
           event: {
             action: event.action,
+            pull_request: {
+              head: {
+                repo: {
+                  full_name:
+                    ("headRepository" in event && event.headRepository) || "openclaw/openclaw",
+                },
+              },
+            },
             comment: { body: event.body ?? "" },
             changes:
               event.changes ??
-              (event.eventName === "pull_request_target"
+              (event.eventName === "pull_request"
                 ? {}
                 : { body: { from: event.previousBody ?? "" } }),
             issue: { pull_request: event.issue ? null : {} },
@@ -510,12 +522,12 @@ describe("security review workflow trust boundaries", () => {
       "enforce",
     ]);
     expect(commands[0]?.if).toBe(
-      "github.event_name == 'pull_request_target' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number",
+      "github.event_name == 'pull_request' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number",
     );
     for (const [eventName, action, target, allowed] of [
-      ["pull_request_target", "synchronize", 42, true],
-      ["pull_request_target", "synchronize", 43, false],
-      ["pull_request_target", "closed", 42, false],
+      ["pull_request", "synchronize", 42, true],
+      ["pull_request", "synchronize", 43, false],
+      ["pull_request", "closed", 42, false],
       ["issue_comment", "created", 42, false],
     ] as const) {
       expect(
@@ -528,7 +540,7 @@ describe("security review workflow trust boundaries", () => {
       ).toBe(allowed);
     }
     expect(commands[1]?.if).toBe(
-      "github.event_name == 'pull_request_target' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number && steps.detect.outputs.autoscrub == 'true'",
+      "github.event_name == 'pull_request' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number && steps.detect.outputs.autoscrub == 'true'",
     );
     for (const [runtime, cancelled, allowed] of [
       ["success", false, true],
@@ -551,7 +563,7 @@ describe("security review workflow trust boundaries", () => {
     expect(tokenSteps.map((step) => step.with?.["app-id"])).toEqual(["2729701", "2971289"]);
     for (const step of tokenSteps) {
       expect(step["continue-on-error"]).toBe(true);
-      expect(step.if).toContain("github.event_name == 'pull_request_target'");
+      expect(step.if).toContain("github.event_name == 'pull_request'");
       expect(step.if).toContain("github.event.action != 'closed'");
       expect(step.if).toContain("matrix.pr == github.event.pull_request.number");
       expect(step.if).toContain("steps.detect.outputs.autoscrub == 'true'");
