@@ -259,8 +259,7 @@ async function resolvePullRequests(api, event, eventName, repository) {
     ) {
       return { selected: [], truncated: false };
     }
-    const number =
-      eventName === "pull_request" ? event.pull_request?.number : event.issue?.number;
+    const number = eventName === "pull_request" ? event.pull_request?.number : event.issue?.number;
     if (!positiveInteger(number)) {
       throw new Error("Security review event has no valid pull request number.");
     }

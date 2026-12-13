@@ -187,7 +187,12 @@ describe("security review workflow trust boundaries", () => {
       expect(checkouts[1]?.["timeout-minutes"]).toBe(5);
       expect(checkouts[0]?.["timeout-minutes"]).toBe(5);
       expect(checkouts[0]?.with).toMatchObject({ path: "security-review-primary" });
-      for (const input of ["ref", "repository", "allow-unsafe-pr-checkout", "persist-credentials"]) {
+      for (const input of [
+        "ref",
+        "repository",
+        "allow-unsafe-pr-checkout",
+        "persist-credentials",
+      ]) {
         expect(checkouts[0]?.with).not.toHaveProperty(input);
       }
       const runtime = job.steps.filter((step) => step.uses === `./${runtimeActionPath}`);
@@ -230,7 +235,7 @@ describe("security review workflow trust boundaries", () => {
           if (step.name === "Report checkout infrastructure retry") {
             expect(step.if).toBe("${{ !cancelled() && steps.checkout.outcome == 'failure' }}");
             expect(step.run).toBe(
-              'echo "::warning::Trusted workflow checkout failed; retrying GitHub source transport once."',
+              'echo "::warning::Workflow checkout failed; retrying GitHub source transport once."',
             );
             continue;
           }
