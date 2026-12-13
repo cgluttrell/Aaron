@@ -1,7 +1,7 @@
 name: Security Review
 
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] executes trusted workflow scripts only; never checks out PR code
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review, edited, closed]
   issue_comment:
     types: [created, edited, deleted]
@@ -17,8 +17,8 @@ permissions:
   actions: read
   statuses: write
 
-# Use the event's trusted default-branch checkout in resolver and review. A SHA
-# can be mistaken for fork code after a merge when it matches merge_commit_sha.
+# PR jobs run only for branches in this repository; outside forks have no secrets.
+# A SHA can be mistaken for fork code after a merge when it matches merge_commit_sha.
 # Sparse checkout also enables blobless fetches. PR contents come from the API,
 # so neither job needs the product source tree.
 # Allow checkout recovery and one hourly API quota reset; scripts share a
@@ -28,9 +28,10 @@ jobs:
     # PR prose is not an approval input. Keep base/permission changes and
     # unknown edit payloads, plus command edits/deletions that revoke approval.
     if: >-
-      ${{ (github.event_name != 'pull_request_target' || github.event.action != 'edited' ||
+      ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'edited' ||
       github.event.changes.base || github.event.changes.maintainer_can_modify ||
-      (!github.event.changes.title && !github.event.changes.body)) &&
+      (!github.event.changes.title && !github.event.changes.body)))) &&
       (github.event_name != 'issue_comment' || (github.event.issue.pull_request &&
       (contains(github.event.comment.body, '/allow-security-sensitive-change') ||
       contains(github.event.comment.body, '/allow-dependencies-change') ||
@@ -51,14 +52,13 @@ jobs:
       has-prs: ${{ steps.event.outputs.has-prs }}
       truncated: ${{ steps.event.outputs.truncated }}
     steps:
-      - name: Check out trusted workflow scripts
+      - name: Check out workflow scripts
         id: checkout
         continue-on-error: true
         timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: security-review-primary
-          persist-credentials: false
           sparse-checkout: |
             /scripts/github/guard-shared.mjs
             /scripts/github/security-review-event.mjs
@@ -67,16 +67,15 @@ jobs:
 
       - name: Report checkout infrastructure retry
         if: ${{ !cancelled() && steps.checkout.outcome == 'failure' }}
-        run: echo "::warning::Trusted workflow checkout failed; retrying GitHub source transport once."
+        run: echo "::warning::Workflow checkout failed; retrying GitHub source transport once."
 
-      - name: Retry trusted workflow checkout
+      - name: Retry workflow checkout
         id: checkout_retry
         if: ${{ !cancelled() && steps.checkout.outcome == 'failure' }}
         timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: security-review-retry
-          persist-credentials: false
           sparse-checkout: |
             /scripts/github/guard-shared.mjs
             /scripts/github/security-review-event.mjs
@@ -85,7 +84,7 @@ jobs:
 
       # A timed-out checkout can leave Git writers or locks behind. Keep its
       # directory isolated and copy only the successful attempt's runtime files.
-      - name: Stage trusted workflow scripts
+      - name: Stage workflow scripts
         id: sources
         env:
           SOURCE_DIRECTORY: ${{ steps.checkout.outcome == 'success' && 'security-review-primary' || 'security-review-retry' }}
@@ -139,14 +138,13 @@ jobs:
       OPENCLAW_SECURITY_REVIEW_PR_NUMBER: ${{ matrix.pr }}
       OPENCLAW_SECURITY_REVIEW_HEAD_SHA: ${{ matrix.head }}
     steps:
-      - name: Check out trusted workflow scripts
+      - name: Check out workflow scripts
         id: checkout
         continue-on-error: true
         timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: security-review-primary
-          persist-credentials: false
           sparse-checkout: |
             /scripts/github/dependency-guard.mjs
             /scripts/github/guard-review.mjs
@@ -164,16 +162,15 @@ jobs:
 
       - name: Report checkout infrastructure retry
         if: ${{ !cancelled() && steps.checkout.outcome == 'failure' }}
-        run: echo "::warning::Trusted workflow checkout failed; retrying GitHub source transport once."
+        run: echo "::warning::Workflow checkout failed; retrying GitHub source transport once."
 
-      - name: Retry trusted workflow checkout
+      - name: Retry workflow checkout
         id: checkout_retry
         if: ${{ !cancelled() && steps.checkout.outcome == 'failure' }}
         timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: security-review-retry
-          persist-credentials: false
           sparse-checkout: |
             /scripts/github/dependency-guard.mjs
             /scripts/github/guard-review.mjs
@@ -189,7 +186,7 @@ jobs:
             /.github/actions/setup-security-review/package-lock.json
           sparse-checkout-cone-mode: false
 
-      - name: Stage trusted workflow scripts
+      - name: Stage workflow scripts
         id: sources
         env:
           SOURCE_DIRECTORY: ${{ steps.checkout.outcome == 'success' && 'security-review-primary' || 'security-review-retry' }}
@@ -197,14 +194,14 @@ jobs:
           cp -R "$SOURCE_DIRECTORY/scripts" scripts
           cp -R "$SOURCE_DIRECTORY/.github" .github
 
-      - name: Setup trusted policy runtime
+      - name: Setup policy runtime
         id: runtime
         timeout-minutes: 3
         uses: ./.github/actions/setup-security-review
 
       - name: Detect dependency changes
         id: detect
-        if: github.event_name == 'pull_request_target' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number
+        if: github.event_name == 'pull_request' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number
         env:
           GITHUB_TOKEN: ${{ github.token }}
           OPENCLAW_SECURITY_REVIEW_MODE: detect
@@ -212,7 +209,7 @@ jobs:
 
       - name: Create autoscrub app token
         id: app-token
-        if: github.event_name == 'pull_request_target' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number && steps.detect.outputs.autoscrub == 'true'
+        if: github.event_name == 'pull_request' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number && steps.detect.outputs.autoscrub == 'true'
         continue-on-error: true
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
@@ -224,7 +221,7 @@ jobs:
 
       - name: Create fallback autoscrub app token
         id: app-token-fallback
-        if: github.event_name == 'pull_request_target' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number && steps.detect.outputs.autoscrub == 'true' && steps.app-token.outcome == 'failure'
+        if: github.event_name == 'pull_request' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number && steps.detect.outputs.autoscrub == 'true' && steps.app-token.outcome == 'failure'
         continue-on-error: true
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
@@ -235,7 +232,7 @@ jobs:
           permission-contents: write
 
       - name: Remove package lockfile changes
-        if: github.event_name == 'pull_request_target' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number && steps.detect.outputs.autoscrub == 'true'
+        if: github.event_name == 'pull_request' && github.event.action != 'closed' && matrix.pr == github.event.pull_request.number && steps.detect.outputs.autoscrub == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           OPENCLAW_DEPENDENCY_GUARD_AUTOSCRUB_TOKEN: ${{ steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
