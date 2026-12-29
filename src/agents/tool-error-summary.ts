@@ -32,11 +32,33 @@ export type ToolErrorSummary = {
     | { kind: "timeout"; timeoutMs: number; partialResults?: number };
 };
 
-const EXEC_LIKE_TOOL_NAMES = new Set(["exec", "bash"]);
+const EXEC_LIKE_TOOL_NAMES = new Set(["exec", "exec_command", "bash"]);
 
 /** Detects shell-execution tools that share retry and mutation semantics. */
 export function isExecLikeToolName(toolName: string): boolean {
   return EXEC_LIKE_TOOL_NAMES.has(normalizeOptionalLowercaseString(toolName) ?? "");
+}
+
+/**
+ * Detects the runtime's own "this command tool does not exist here" errors.
+ * A failed command's output lands in the same field, so every text must match
+ * from the start and name a command tool. The name can differ from the summary's,
+ * because the embedded runner stores `bash` as `exec`.
+ */
+export function isMissingExecToolError(summary: ToolErrorSummary): boolean {
+  const message = normalizeOptionalLowercaseString(summary.error);
+  if (!message || !isExecLikeToolName(summary.toolName)) {
+    return false;
+  }
+  return [...EXEC_LIKE_TOOL_NAMES].some(
+    (name) =>
+      message.startsWith(`${name} tool unavailable`) ||
+      message.startsWith(`${name} is not available in this turn.`) ||
+      message === `openclaw tool is unavailable: ${name}` ||
+      message === `openclaw tool is not available for this turn: ${name}` ||
+      message === `unknown openclaw tool: ${name}` ||
+      message === `tool ${name} not found`,
+  );
 }
 
 const MAX_ABORT_SUMMARY_LENGTH = 160;
