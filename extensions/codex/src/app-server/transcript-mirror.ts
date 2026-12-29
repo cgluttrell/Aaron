@@ -32,6 +32,7 @@ import {
   attachCodexMirrorIdentity,
   attachUpstreamUserText,
   readMirrorIdentity,
+  readUpstreamUserText,
 } from "./upstream-prompt-provenance.js";
 import {
   buildResolvedCodexUserPromptMessage,
@@ -153,6 +154,13 @@ async function mirrorBestEffort(params: {
         return identity ? [[identity, fingerprintCodexMirrorSourceMessage(message)] as const] : [];
       }),
     );
+    if (admittedPromptIdentity && admittedPrompt && !readUpstreamUserText(admittedPrompt)) {
+      // The host stamps the stored content alone when it keeps no upstream text.
+      expectedFingerprints.set(
+        admittedPromptIdentity,
+        fingerprintCodexMirrorSourceMessage(admittedPrompt),
+      );
+    }
     const mirroredMessages = [
       ...(admittedPrompt ? [admittedPrompt] : []),
       ...mirrorResult.messagesPresent,

@@ -14,7 +14,7 @@ import { snapshotTranscriptTurnAdmission } from "../config/sessions/transcript-e
 import { getOwnedSessionTranscriptWriterFence } from "../config/sessions/transcript-write-context.js";
 import { isSameOpenClawAgentDatabasePath } from "../state/openclaw-agent-db.paths.js";
 import { getUserTurnTranscriptAdmissionOwner } from "./user-turn-transcript-admission.js";
-import { prepareUserTurnTranscriptAnnotation } from "./user-turn-transcript-annotation-message.js";
+import { prepareStoredUserTurnTranscriptAnnotation } from "./user-turn-transcript-annotation-message.js";
 import {
   prepareModelPromptProjection,
   readModelPromptProjection,
@@ -153,7 +153,7 @@ export function bindUserTurnTranscriptAnnotation(params: {
           if (!isDeepStrictEqual(current, admittedMessage)) {
             throw new Error("native prompt annotation cannot replace an edited admission");
           }
-          const annotatedMessage = prepareUserTurnTranscriptAnnotation(
+          const annotatedMessage = prepareStoredUserTurnTranscriptAnnotation(
             admittedMessage,
             capturedAnnotation,
             params.runId,
