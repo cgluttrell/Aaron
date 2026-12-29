@@ -23,7 +23,7 @@ import {
 import type { PreparedProviderFailoverOwner } from "../../failover/provider-patterns.js";
 import { isProviderModelRerouted } from "../../provider-model-route.js";
 import type { ReplyDeliveryState } from "../../reply-completion.js";
-import { isExecLikeToolName } from "../../tool-error-summary.js";
+import { isExecLikeToolName, isMissingExecToolError } from "../../tool-error-summary.js";
 import { getCoreTtsAttemptResultMediaUrls } from "../../tools/tts-tool-result-provenance.js";
 import type { NormalizedUsage } from "../../usage.js";
 import {
@@ -373,7 +373,12 @@ export function prepareEmbeddedRunTerminal(input: {
   let failureSignal: EmbeddedRunFailureSignal | undefined;
   const lastToolError = attempt.lastToolError;
   if (runParams.trigger === "cron" && lastToolError && isExecLikeToolName(lastToolError.toolName)) {
-    const code = normalizeOptionalString(lastToolError.errorCode);
+    const errorCode = normalizeOptionalString(lastToolError.errorCode);
+    // A missing command tool carries no known code, but the job could not act either.
+    const code =
+      errorCode !== "SYSTEM_RUN_DENIED" && isMissingExecToolError(lastToolError)
+        ? "INVALID_REQUEST"
+        : errorCode;
     if (code === "SYSTEM_RUN_DENIED" || code === "INVALID_REQUEST") {
       const message = normalizeOptionalString(lastToolError.error) ?? code;
       failureSignal = {

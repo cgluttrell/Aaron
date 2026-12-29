@@ -213,3 +213,47 @@ it.each([
     );
   },
 );
+
+it.each([
+  ["exec", "exec tool unavailable in this environment"],
+  ["exec_command", "OpenClaw tool is unavailable: exec_command"],
+  ["exec", "OpenClaw tool is not available for this turn: exec"],
+  ["exec", "Unknown OpenClaw tool: exec"],
+  ["exec", "exec is not available in this turn. Do not retry exec."],
+  ["exec", "Tool exec not found"],
+  ["exec", "Tool bash not found"],
+] as const)(
+  "fails a cron run when %s reports missing command tool: %s",
+  async (toolName, error) => {
+    const prepared = await prepareAttempt({
+      runParams: { trigger: "cron" },
+      attempt: attemptResult({ lastToolError: { toolName, error } }),
+    });
+    expect(prepared.failureSignal).toEqual({
+      kind: "execution_denied",
+      source: "tool",
+      toolName,
+      code: "INVALID_REQUEST",
+      message: error,
+      fatalForCron: true,
+    });
+  },
+);
+
+it.each([
+  ["cron", "exec", "sh: 1: foo: not found"],
+  ["cron", "bash", "networkInterfaces() unavailable in this environment"],
+  ["cron", "exec", "memory-core: intent tool unavailable: no provider"],
+  ["cron", "bash", "The tool is unavailable, try later"],
+  ["cron", "exec", "Tool read not found"],
+  ["cron", "exec", "Unknown OpenClaw tool: read"],
+  ["cron", "exec", "Error: Tool exec not found in the list"],
+  ["cron", "read", "Tool read not found"],
+  ["user", "exec", "Tool exec not found"],
+] as const)("keeps a %s run of %s without a denial for: %s", async (trigger, toolName, error) => {
+  const prepared = await prepareAttempt({
+    runParams: { trigger },
+    attempt: attemptResult({ lastToolError: { toolName, error } }),
+  });
+  expect(prepared.failureSignal).toBeUndefined();
+});
