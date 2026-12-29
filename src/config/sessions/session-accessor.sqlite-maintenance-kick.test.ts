@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createDeferred, withinTest } from "../../../test/helpers/promise.js";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import { SessionManager } from "../../agents/sessions/session-manager.js";
+import { withCliProcessScope } from "../../cli/runtime-cleanup-scope.js";
 import { settlePendingFinalDelivery } from "../../infra/outbound/delivery-completion.js";
 import * as logging from "../../logging/logger.js";
 import {
@@ -89,6 +90,35 @@ function observeWarnings() {
   vi.spyOn(logging, "getChildLogger").mockReturnValue(logger);
   return vi.spyOn(logger, "warn");
 }
+
+it.each([false, true])(
+  "starts upkeep for an ordinary write but not a one-shot CLI write (one-shot=%s)",
+  async (oneShot) => {
+    const { request } = createStore(1_000, { workerMaintenance: true });
+    const maintenance = createOpenClawDatabaseMaintenanceScope({
+      schemaMaintenance: true,
+      assertOwnerCurrent() {},
+      assertDatabaseAccess() {},
+    });
+    maintenanceScopes.push(maintenance);
+    const dispatch = vi.mocked(reclamationRun.runSqliteSessionReclamation);
+    const write = () => maintenance.run(() => kickSessionEntryMaintenanceAfterWrite(request));
+
+    if (oneShot) {
+      withCliProcessScope(write);
+    } else {
+      write();
+    }
+    await yieldToEventLoop();
+    await vi.advanceTimersByTimeAsync(1_001);
+    await maintenance.close();
+    if (oneShot) {
+      expect(dispatch).not.toHaveBeenCalled();
+    } else {
+      expect(dispatch).toHaveBeenCalled();
+    }
+  },
+);
 
 it("joins automatic worker maintenance while Doctor drainage waits on other work", async () => {
   const { request } = createStore(1_000, { workerMaintenance: true });

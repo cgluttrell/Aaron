@@ -1,6 +1,7 @@
 import { addAbortListener } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 import { formatErrorMessage } from "@openclaw/normalization-core/error-coercion";
+import { hasCliProcessScope } from "../../cli/runtime-cleanup-scope.js";
 import { captureRuntimeWorkerGenerationContext } from "../../infra/runtime-worker-generation.js";
 import {
   assertExistingDatabaseIdentity,
@@ -119,7 +120,8 @@ export function kickSessionEntryMaintenanceAfterWrite(
     }
     return;
   }
-  if (params.skipMaintenance) {
+  // A one-shot command exits before upkeep can finish; the Gateway does it.
+  if (params.skipMaintenance || hasCliProcessScope()) {
     return;
   }
   if (owner) {
