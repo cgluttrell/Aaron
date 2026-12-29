@@ -1,8 +1,20 @@
+import { sanitizeTranscriptMessage } from "../agents/transcript-sanitize.js";
 import { sha256HexPrefixCore } from "../infra/crypto-digest.js";
 import type {
   PersistedUserTurnMessage,
   UserTurnTranscriptAnnotation,
 } from "./user-turn-transcript.types.js";
+
+function fingerprintUserTurn(message: PersistedUserTurnMessage, upstreamUserText: string): string {
+  return sha256HexPrefixCore(
+    JSON.stringify({
+      role: "user",
+      content: message.content,
+      upstreamUserText: upstreamUserText || undefined,
+    }),
+    32,
+  );
+}
 
 /** Native annotation extends the admitted message without replacing any source facts. */
 export function prepareUserTurnTranscriptAnnotation(
@@ -25,16 +37,7 @@ export function prepareUserTurnTranscriptAnnotation(
   ) {
     throw new Error("native prompt annotation requires complete provenance");
   }
-  const fingerprint = (upstreamUserText: string) =>
-    sha256HexPrefixCore(
-      JSON.stringify({
-        role: "user",
-        content: message.content,
-        upstreamUserText: upstreamUserText || undefined,
-      }),
-      32,
-    );
-  if (fingerprint(fields.upstreamUserText) !== fields.mirrorSourceFingerprint) {
+  if (fingerprintUserTurn(message, fields.upstreamUserText) !== fields.mirrorSourceFingerprint) {
     throw new Error("native prompt annotation does not match admitted content");
   }
   const metadata = message["__openclaw"] ?? {};
@@ -43,7 +46,7 @@ export function prepareUserTurnTranscriptAnnotation(
   const replacesOwnAttempt = Boolean(
     previous?.mirrorIdentity &&
     previous.mirrorOrigin === fields.mirrorOrigin &&
-    fingerprint(previous.upstreamUserText) === previous.mirrorSourceFingerprint,
+    fingerprintUserTurn(message, previous.upstreamUserText) === previous.mirrorSourceFingerprint,
   );
   if (
     metadata.runTerminal !== undefined ||
@@ -55,6 +58,30 @@ export function prepareUserTurnTranscriptAnnotation(
     throw new Error("native prompt annotation conflicts with recorded provenance");
   }
   return { ...message, __openclaw: { ...metadata, ...fields } };
+}
+
+/** Keeps the saved annotation within the transcript's own storage rules for text. */
+export function prepareStoredUserTurnTranscriptAnnotation(
+  message: PersistedUserTurnMessage,
+  annotation: UserTurnTranscriptAnnotation,
+  runId: string,
+): PersistedUserTurnMessage {
+  // Check the harness evidence first, exactly as it was submitted.
+  const annotated = prepareUserTurnTranscriptAnnotation(message, annotation, runId);
+  const probe = { role: "user" as const, content: annotation.upstreamUserText, timestamp: 0 };
+  if (sanitizeTranscriptMessage(probe) === probe) {
+    return annotated;
+  }
+  // An empty text makes every reader use the stored content; the stamp stays valid for it.
+  return prepareUserTurnTranscriptAnnotation(
+    message,
+    {
+      ...annotation,
+      upstreamUserText: "",
+      mirrorSourceFingerprint: fingerprintUserTurn(message, ""),
+    },
+    runId,
+  );
 }
 
 /** A saved annotation belongs only to its exact admitted run; its bytes still need validation. */
