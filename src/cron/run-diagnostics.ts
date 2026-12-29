@@ -214,6 +214,32 @@ function createCronRunDiagnosticsFromToolPayload(
   return mergeCronRunDiagnostics(detailsDiagnostics, textDiagnostics);
 }
 
+/** Warns when a model turn had no tool, or only the message tool, to do its work with. */
+function createCronRunDiagnosticsFromToolSurface(
+  systemPromptReport: unknown,
+  opts?: { nowMs?: () => number },
+): CronRunDiagnostics | undefined {
+  const report = asOptionalObjectRecord(systemPromptReport);
+  const tools = asOptionalObjectRecord(report?.tools);
+  if (report?.source !== "run" || !tools || !Array.isArray(tools.entries)) {
+    return undefined;
+  }
+  // Tools loaded on demand are listed apart, and the turn can still use them.
+  const deferred = asOptionalObjectRecord(tools.deferred)?.entries;
+  const entries: unknown[] = [...tools.entries, ...(Array.isArray(deferred) ? deferred : [])];
+  const names = entries.map((entry) =>
+    normalizeOptionalString(asOptionalObjectRecord(entry)?.name),
+  );
+  if (names.some((name) => name !== "message")) {
+    return undefined;
+  }
+  const message =
+    names.length === 0
+      ? "Cron agent turn ran with 0 tools available (zero tools); the job could not act."
+      : `Cron agent turn ran with ${names.length} tool available (message; only the message tool); the job could not do work beyond sending a message.`;
+  return createCronRunDiagnosticsFromError("agent-run", message, { ...opts, severity: "warn" });
+}
+
 /** Extracts cron run diagnostics from agent result payloads and metadata. */
 export function createCronRunDiagnosticsFromAgentResult(
   result: unknown,
@@ -277,5 +303,6 @@ export function createCronRunDiagnosticsFromAgentResult(
       }),
     );
   }
+  diagnostics.push(createCronRunDiagnosticsFromToolSurface(meta.systemPromptReport, opts));
   return mergeCronRunDiagnostics(...diagnostics);
 }
