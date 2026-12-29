@@ -138,6 +138,34 @@ test("workspace enumeration isolates corrupt neighbors while preserving order an
   }
 });
 
+test("a replacement writes only new or changed rows", async () => {
+  const writes = { register: 0, delete: 0 };
+  const { scope, foreignWorkspace } = createFixture((operation) => {
+    writes[operation] += 1;
+  });
+  const replace = async (entries: Array<{ key: string; value: unknown }>) => {
+    writes.register = 0;
+    writes.delete = 0;
+    await writeMemoryCoreWorkspaceEntries({ ...scope, entries });
+    return { ...writes };
+  };
+  const a = { key: "a.txt", value: { path: "a.txt", mtime: 1 } };
+  const b = { key: "b.txt", value: { path: "b.txt", mtime: 2 } };
+  const changed = { key: "b.txt", value: { path: "b.txt", mtime: 99 } };
+  await writeValue(foreignWorkspace, "a.txt", "foreign");
+
+  expect(await replace([a, b])).toEqual({ register: 2, delete: 0 });
+  expect(await replace([a, b])).toEqual({ register: 0, delete: 0 });
+  expect(await replace([a, changed])).toEqual({ register: 1, delete: 0 });
+  expect(await readValues(scope)).toEqual({ "a.txt": a.value, "b.txt": changed.value });
+  // Duplicate keys keep the store's order: the last value wins, even when it is the stored one.
+  expect(await replace([a, b, changed])).toEqual({ register: 2, delete: 0 });
+  expect(await readValues(scope)).toEqual({ "a.txt": a.value, "b.txt": changed.value });
+  expect(await replace([a])).toEqual({ register: 0, delete: 1 });
+  expect(await readValues(scope)).toEqual({ "a.txt": a.value });
+  expect(await readValues(foreignWorkspace)).toEqual({ "a.txt": "foreign" });
+});
+
 test("supports existing keyed-store adapters without range reads", async () => {
   const { scope, foreignWorkspace } = createFixture(undefined, false);
   await writeValue(foreignWorkspace, "foreign", "foreign");
