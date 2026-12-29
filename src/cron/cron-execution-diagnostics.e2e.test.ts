@@ -127,6 +127,8 @@ async function runCase(name: string, modelRef: ModelRef = defaultModel, localBas
           history: history!,
           lastError: cron.getJob(job.id)?.state.lastError,
           lastErrorReason: cron.getJob(job.id)?.state.lastErrorReason,
+          lastRunStatus: cron.getJob(job.id)?.state.lastRunStatus,
+          lastDiagnosticSummary: cron.getJob(job.id)?.state.lastDiagnosticSummary,
         };
       } finally {
         cron.stop();
@@ -311,6 +313,70 @@ describe("cron execution diagnostics", { concurrent: false }, () => {
         summary: "exec tool failed",
         ...diagnostic("exec", "warn", "exec tool failed", "exec", true),
       },
+    });
+  });
+
+  describe("tool surface of the model turn", () => {
+    const report = (names: string[], deferred: string[] = []) => ({
+      source: "run",
+      generatedAt: 1,
+      systemPrompt: { chars: 1, projectContextChars: 0, nonProjectContextChars: 1 },
+      injectedWorkspaceFiles: [],
+      skills: { promptChars: 0, entries: [] },
+      tools: {
+        listChars: 0,
+        schemaChars: 0,
+        entries: names.map((name) => ({ name, summaryChars: 1, schemaChars: 1 })),
+        deferred: { entries: deferred.map((name) => ({ name, schemaChars: 1 })), schemaChars: 1 },
+      },
+    });
+
+    async function runWithTools(names: string[], name: string, deferred: string[] = []) {
+      mockRunCronFallbackPassthrough();
+      runEmbeddedAgentMock.mockResolvedValueOnce({
+        payloads: [{ text: "done" }],
+        meta: { agentMeta: {}, systemPromptReport: report(names, deferred) },
+      });
+      return await runCase(name);
+    }
+
+    it.each([
+      [[], "zero tools", "with 0 tools available"],
+      [["message"], "only the message tool", "with 1 tool available (message"],
+    ])("warns when the turn had %j tools", async (names, phrase, countPhrase) => {
+      const outcome = await runWithTools(names, `tools ${phrase}`);
+      for (const entry of [outcome.finished, outcome.history]) {
+        expect(entry.diagnostics?.entries).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              source: "agent-run",
+              severity: "warn",
+              message: expect.stringContaining(phrase),
+            }),
+            expect.objectContaining({
+              source: "agent-run",
+              message: expect.stringContaining(countPhrase),
+            }),
+          ]),
+        );
+      }
+      expect(outcome.lastDiagnosticSummary).toContain(phrase);
+      expect(outcome.lastDiagnosticSummary).toContain(countPhrase);
+    });
+
+    it.each([
+      [["message", "exec", "read"], []],
+      [["message"], ["exec", "read"]],
+    ])("records a plain ok with real tools %j, on demand %j", async (names, deferred) => {
+      const outcome = await runWithTools(names, `tools ${deferred.length}`, deferred);
+      for (const entry of [outcome.finished, outcome.history]) {
+        expect(entry.status).toBe("ok");
+        expect((entry.diagnostics?.entries ?? []).filter((d) => d.source === "agent-run")).toEqual(
+          [],
+        );
+      }
+      expect(outcome.lastRunStatus).toBe("ok");
+      expect(outcome.lastDiagnosticSummary).toBeUndefined();
     });
   });
 
