@@ -132,6 +132,9 @@ export class DiscordThreadInitialMessageError extends Error {
   }
 }
 
+// Discord returns 50 when no limit is sent, which is a lot of context for an agent.
+const DEFAULT_MESSAGE_READ_LIMIT = 10;
+
 export async function readMessagesDiscord(
   channelId: string,
   query: DiscordMessageQuery | undefined,
@@ -142,11 +145,8 @@ export async function readMessagesDiscord(
   const limit =
     typeof messageQuery.limit === "number" && Number.isFinite(messageQuery.limit)
       ? Math.min(Math.max(Math.floor(messageQuery.limit), 1), 100)
-      : undefined;
-  const params: Record<string, string | number> = {};
-  if (limit) {
-    params.limit = limit;
-  }
+      : DEFAULT_MESSAGE_READ_LIMIT;
+  const params: Record<string, string | number> = { limit };
   for (const key of ["before", "after", "around"] as const) {
     const value = messageQuery[key];
     if (value) {
