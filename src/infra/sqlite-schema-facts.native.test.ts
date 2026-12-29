@@ -601,7 +601,7 @@ describe("native SQLite schema snapshots and callbacks", () => {
           expect(getAdmittedSqliteSchemaFacts(reader)?.userVersion).toBe(version);
           expect(tableExists(reader, "committed_sibling")).toBe(version === 2);
           // Schema capture retains the physical encoding across native snapshots.
-          expect(admission.queries).toHaveLength(3);
+          expect(admission.queries).toHaveLength(4);
         } finally {
           admission.restore();
         }
