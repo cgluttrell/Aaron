@@ -11,7 +11,10 @@ globalThis.fetch = async (url, options = {}) => {
   const parsed = new URL(url);
   const method = options.method ?? "GET";
   const body = options.body ? JSON.parse(options.body) : undefined;
-  appendFileSync(fixture.logPath, `${JSON.stringify({ method, path: parsed.pathname, body })}\n`);
+  appendFileSync(
+    fixture.logPath,
+    `${JSON.stringify({ method, path: parsed.pathname, ...(parsed.search ? { query: parsed.search } : {}), body })}\n`,
+  );
   const statusCommit = /^\/repos\/[^/]+\/[^/]+\/statuses\/([a-f0-9]{40})$/u.exec(parsed.pathname);
   const recordStatus = () => {
     if (method === "POST" && statusCommit) {
@@ -45,7 +48,9 @@ globalThis.fetch = async (url, options = {}) => {
       : responseRoute.responses[0]
     : responseRoute;
   if (value?.advanceMs !== undefined) {
-    if (!advanceClock) throw new Error("Elapsed response fixtures require the isolated clock.");
+    if (!advanceClock) {
+      throw new Error("Elapsed response fixtures require the isolated clock.");
+    }
     advanceClock(value.advanceMs);
     value = value.response;
   }
@@ -57,7 +62,9 @@ globalThis.fetch = async (url, options = {}) => {
     expire();
     return new Promise(() => {});
   }
-  if (value?.recordStatusBeforeError) recordStatus();
+  if (value?.recordStatusBeforeError) {
+    recordStatus();
+  }
   if (value?.recordCommentBeforeError) {
     publishedComments.set(parsed.pathname, {
       id: 321,

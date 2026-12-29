@@ -11,6 +11,7 @@ import {
   securityReviewContracts,
 } from "./guard-review.mjs";
 import {
+  GITHUB_API_REQUEST_TIMEOUT_MS,
   GitHubDiffDataError,
   GitHubNoticePublicationError,
   GitHubRateLimitError,
@@ -60,7 +61,7 @@ function assertCiRunIdentity(current, expected) {
   }
 }
 
-async function ciState(review) {
+async function ciState(review, deadline) {
   const { api, owner, repo, pullRequest } = review;
   const completedRunId = Number(process.env.OPENCLAW_SECURITY_REVIEW_CI_RUN_ID || 0);
   const completedAttempt = Number(process.env.OPENCLAW_SECURITY_REVIEW_CI_RUN_ATTEMPT || 0);
@@ -145,8 +146,13 @@ async function ciState(review) {
   // GitHub can persistently fail a large job page while smaller pages of the same
   // range succeed. Larger sizes skip server-error retries, which would spend the
   // request deadline, and request that range again at half size. The smallest
-  // size keeps the normal retry and recovery path.
-  for (let perPage = 100, page = 1; ; page += 1) {
+  // size retries one read timeout before the normal recovery path.
+  for (let perPage = 100, page = 1, retriedSmallestPage = false; ; page += 1) {
+    if (Date.now() + GITHUB_API_REQUEST_TIMEOUT_MS > deadline) {
+      throw new GitHubReadTimeoutError(
+        "GitHub job read cannot finish before the security review deadline.",
+      );
+    }
     let result;
     try {
       result = await api.request(
@@ -154,8 +160,16 @@ async function ciState(review) {
         { retryServerErrors: perPage === 25 },
       );
     } catch (error) {
-      if (perPage === 25 || !(error?.status >= 500)) {
+      if (!(error instanceof GitHubReadTimeoutError) && !(error?.status >= 500)) {
         throw error;
+      }
+      if (perPage === 25) {
+        if (!(error instanceof GitHubReadTimeoutError) || retriedSmallestPage) {
+          throw error;
+        }
+        retriedSmallestPage = true;
+        page -= 1;
+        continue;
       }
       perPage /= 2;
       // Page `page` starts at the same offset as page `2 * page - 1` at half size.
@@ -171,6 +185,7 @@ async function ciState(review) {
     ) {
       throw new Error("CI returned an invalid job list.");
     }
+    retriedSmallestPage = false;
     totalCount = result.total_count;
     for (const job of result.jobs) {
       if (!Number.isSafeInteger(job?.id) || job.id <= 0) {
@@ -208,7 +223,7 @@ async function ciState(review) {
 let recoveryReview;
 let currentReview;
 
-async function main() {
+async function main(deadline) {
   const mode = process.env.OPENCLAW_SECURITY_REVIEW_MODE ?? "enforce";
   if (!["detect", "autoscrub", "enforce", "prepare"].includes(mode)) {
     throw new Error(`Unknown security review mode: ${mode}`);
@@ -290,7 +305,7 @@ async function main() {
         return;
       }
     }
-    const ci = await ciState(review);
+    const ci = await ciState(review, deadline);
     if (ci === "pending") {
       await assertGuardUnchanged(review);
       await publishGuardStatus(review, "pending", securityReviewContracts.combined.waiting);
@@ -363,8 +378,8 @@ async function main() {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   withSecurityReviewRecovery(
-    async () => {
-      await main();
+    async (deadline) => {
+      await main(deadline);
       if (
         process.env.OPENCLAW_SECURITY_REVIEW_MODE === "prepare" &&
         currentReview &&
