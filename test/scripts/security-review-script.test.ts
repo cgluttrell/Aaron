@@ -171,6 +171,7 @@ function evaluate(
           method: string;
           delay?: number;
           path: string;
+          query?: string;
           body?: { context?: string; state?: string; body?: string };
         },
     );
@@ -314,7 +315,9 @@ describe("combined security review entry point", () => {
 
   it("rereads author authority after a read deadline instead of retaining approval", () => {
     const result = evaluate({
-      [jobsPath]: { responses: [{ requestTimeout: "fetch" }, jobs] },
+      [runsPath]: {
+        responses: [{ requestTimeout: "fetch" }, { total_count: 1, workflow_runs: [run] }],
+      },
       [rolePath]: settles({ role_name: "maintain" }, { role_name: "read" }),
     });
     expectReview(result, "failure", 0, [1_000]);
@@ -1477,6 +1480,133 @@ describe("combined security review entry point", () => {
     expect(result.requests.filter((entry) => `GET ${entry.path}` === jobsPath)).toHaveLength(
       Object.keys(pages).length,
     );
+  });
+
+  const jobReads = (result: ReviewResult) =>
+    result.requests
+      .filter((entry) => entry.method === "GET" && entry.path === jobsPath.slice(4))
+      .map((entry) => entry.query);
+
+  it("retries a timed-out first job range at 50 without rereading jobs", () => {
+    const result = evaluate({
+      [jobsPath]: { httpError: 404 },
+      [`${jobsPath}?per_page=100&page=1`]: { requestTimeout: "fetch" },
+      [`${jobsPath}?per_page=50&page=1`]: jobPage(0, 50, 60),
+      [`${jobsPath}?per_page=50&page=2`]: jobPage(50, 10, 60),
+    });
+    expectReview(result, ["pending", "success"], 0, []);
+    expect(jobReads(result)).toEqual([
+      "?per_page=100&page=1",
+      "?per_page=50&page=1",
+      "?per_page=50&page=2",
+    ]);
+  });
+
+  it("keeps earlier jobs when a later range times out at 100 and 50", () => {
+    const result = evaluate({
+      [jobsPath]: { httpError: 404 },
+      [`${jobsPath}?per_page=100&page=1`]: {
+        responses: [jobPage(0, 100, 130), { httpError: 404 }],
+      },
+      [`${jobsPath}?per_page=100&page=2`]: { requestTimeout: "fetch" },
+      [`${jobsPath}?per_page=50&page=3`]: { requestTimeout: "fetch" },
+      [`${jobsPath}?per_page=25&page=5`]: jobPage(100, 25, 130),
+      [`${jobsPath}?per_page=25&page=6`]: jobPage(125, 5, 130),
+    });
+    expectReview(result, ["pending", "success"], 0, []);
+    expect(jobReads(result)).toEqual([
+      "?per_page=100&page=1",
+      "?per_page=100&page=2",
+      "?per_page=50&page=3",
+      "?per_page=25&page=5",
+      "?per_page=25&page=6",
+    ]);
+  });
+
+  it("retries a 25-job page once after a read timeout", () => {
+    const result = evaluate({
+      [jobsPath]: { httpError: 404 },
+      [`${jobsPath}?per_page=100&page=1`]: { requestTimeout: "fetch" },
+      [`${jobsPath}?per_page=50&page=1`]: { requestTimeout: "fetch" },
+      [`${jobsPath}?per_page=25&page=1`]: {
+        responses: [{ requestTimeout: "fetch" }, jobPage(0, 1, 1)],
+      },
+    });
+    expectReview(result, ["pending", "success"], 0, []);
+    expect(jobReads(result)).toEqual([
+      "?per_page=100&page=1",
+      "?per_page=50&page=1",
+      "?per_page=25&page=1",
+      "?per_page=25&page=1",
+    ]);
+  });
+
+  it("publishes an incomplete failure when every job read times out", () => {
+    const result = evaluate({ [jobsPath]: { requestTimeout: "fetch" } });
+    expectReview(result, "failure", 1, [1_000, 2_000, 4_000]);
+    expect(result.combined).not.toContain("success");
+    expect(jobReads(result).slice(0, 4)).toEqual([
+      "?per_page=100&page=1",
+      "?per_page=50&page=1",
+      "?per_page=25&page=1",
+      "?per_page=25&page=1",
+    ]);
+    expect(result.requests.at(-1)).toMatchObject({
+      body: {
+        context: "openclaw/ci-gate",
+        state: "failure",
+        description: "PR #7: Security review incomplete: GitHub read timed out; re-run this check",
+      },
+    });
+  });
+
+  it("does not accept a failed gate on the last page after a timeout", () => {
+    const failed = jobPage(50, 10, 60);
+    failed.jobs.at(-1)!.conclusion = "failure";
+    const result = evaluate({
+      [jobsPath]: { httpError: 404 },
+      [`${jobsPath}?per_page=100&page=1`]: { requestTimeout: "fetch" },
+      [`${jobsPath}?per_page=50&page=1`]: jobPage(0, 50, 60),
+      [`${jobsPath}?per_page=50&page=2`]: failed,
+    });
+    expectReview(result, ["pending", "failure"], 0, []);
+    expect(jobReads(result)).toHaveLength(3);
+  });
+
+  it("publishes timeout failure without another job read when the deadline is near", () => {
+    const result = evaluate({ [jobsPath]: jobs }, "enforce", Date.parse("2026-01-02T00:00:29Z"));
+    expectReview(result, ["pending", "failure"], 1, []);
+    expect(jobReads(result)).toEqual([]);
+    expect(result.requests.at(-1)).toMatchObject({
+      body: {
+        context: "openclaw/ci-gate",
+        state: "failure",
+        description: "PR #7: Security review incomplete: GitHub read timed out; re-run this check",
+      },
+    });
+  });
+
+  it("finishes 290 jobs at 25 per page with one timeout per page", () => {
+    const pages = Object.fromEntries(
+      Array.from({ length: 12 }, (_, index) => [
+        `${jobsPath}?per_page=25&page=${index + 1}`,
+        {
+          responses: [
+            { requestTimeout: "fetch" },
+            jobPage(index * 25, Math.min(25, 290 - index * 25), 290),
+          ],
+        },
+      ]),
+    );
+    const result = evaluate({
+      [jobsPath]: { httpError: 404 },
+      [`${jobsPath}?per_page=100&page=1`]: { requestTimeout: "fetch" },
+      [`${jobsPath}?per_page=50&page=1`]: { requestTimeout: "fetch" },
+      ...pages,
+    });
+    expectReview(result, ["pending", "success"], 0, []);
+    expect(jobReads(result)).toHaveLength(26);
+    expect(jobReads(result).filter((query) => query === "?per_page=25&page=12")).toHaveLength(2);
   });
 
   it("keeps normal read retries and fails closed when the smallest job page fails", () => {

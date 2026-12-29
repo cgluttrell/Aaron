@@ -451,7 +451,11 @@ export async function failGuard(guard, error, { terminal = false } = {}) {
   ) {
     return;
   }
-  await publishGuardStatus(guard, "failure", "Security review failed; see workflow details").catch(
+  const description =
+    error instanceof GitHubReadTimeoutError || error?.cause instanceof GitHubReadTimeoutError
+      ? "Security review incomplete: GitHub read timed out; re-run this check"
+      : "Security review failed; see workflow details";
+  await publishGuardStatus(guard, "failure", description).catch(
     /** @param {unknown} publicationError */ (publicationError) => {
       console.error(
         publicationError instanceof Error ? publicationError.message : String(publicationError),

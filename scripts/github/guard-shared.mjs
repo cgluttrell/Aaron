@@ -83,7 +83,7 @@ export async function withSecurityReviewRecovery(evaluate, { checkCurrent } = {}
           await checkCurrent();
         }
       }
-      return await evaluate();
+      return await evaluate(deadline);
     } catch (error) {
       const rateLimited = error instanceof GitHubRateLimitError;
       const inconsistentDiff = error instanceof GitHubDiffDataError;
